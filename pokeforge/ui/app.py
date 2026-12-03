@@ -1,0 +1,448 @@
+# PokeForge — main application shell (Tkinter)
+# Sidebar + topbar + view router + command palette, mirroring the web app's
+# src/app/page.tsx, sidebar.tsx, topbar.tsx and command-palette.tsx.
+
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from typing import Any, Callable, Dict, List, Optional
+
+from ..db import Database
+from ..seed import seed_demo_project
+from . import theme
+from .theme import (BG, BORDER, FG, MUTED, PRIMARY, SUCCESS, DANGER, WARNING, SIDEBAR,
+                    SURFACE, SURFACE_2)
+from .widgets import PokeballIcon, Toast
+
+# View ids (mirror of the web app's ViewId)
+VIEW_DASHBOARD = "dashboard"
+VIEW_SPECIES = "species"
+VIEW_MOVES = "moves"
+VIEW_TYPES = "types"
+VIEW_ABILITIES = "abilities"
+VIEW_ITEMS = "items"
+VIEW_STATUSES = "statuses"
+VIEW_ENCOUNTERS = "encounters"
+VIEW_TRAINERS = "trainers"
+VIEW_EVOLUTIONS = "evolutions"
+VIEW_COMPARER = "comparer"
+VIEW_CALCULATOR = "calculator"
+VIEW_SAFETY = "safety"
+VIEW_EXPORT = "export"
+VIEW_SETTINGS = "settings"
+
+
+class PokeForgeApp(tk.Tk):
+    def __init__(self, db: Optional[Database] = None):
+        super().__init__()
+        self.db = db or Database()
+        self.title("PokéForge — pokeemerald-expansion editor")
+        self.geometry("1280x800")
+        self.minsize(1024, 640)
+        theme.apply_theme(self)
+
+        self.current_project_id: Optional[str] = self.db.get_setting("current_project_id")
+        if self.current_project_id and not self.db.get_project(self.current_project_id):
+            self.current_project_id = None
+        self.current_view_id = VIEW_DASHBOARD
+        self.view_factories: Dict[str, Callable[[tk.Frame, "PokeForgeApp"], tk.Frame]] = {}
+        self._register_views()
+
+        self._build_layout()
+        self.bind("<Control-k>", lambda e: self.open_command_palette())
+        self.bind("<Control-p>", lambda e: self.open_command_palette())
+
+        if not self.db.list_projects():
+            self.after(300, self._suggest_seed)
+
+        self.show_view(self.current_view_id)
+
+    # ------------------------------------------------------------------
+    # Layout
+    # ------------------------------------------------------------------
+
+    def _register_views(self):
+        from .views.dashboard import DashboardView
+        from .views.species_view import SpeciesView
+        from .views.moves_view import MovesView
+        from .views.types_view import TypesView
+        from .views.abilities_view import AbilitiesView
+        from .views.items_view import ItemsView
+        from .views.statuses_view import StatusesView
+        from .views.encounters_view import EncountersView
+        from .views.trainers_view import TrainersView
+        from .views.evolutions_view import EvolutionsView
+        from .views.comparer_view import ComparerView
+        from .views.calculator_view import CalculatorView
+        from .views.safety_view import SafetyView
+        from .views.export_view import ExportView
+        from .views.settings_view import SettingsView
+        from .project_picker import ProjectPickerView
+
+        self.view_classes = {
+            VIEW_DASHBOARD: DashboardView,
+            VIEW_SPECIES: SpeciesView,
+            VIEW_MOVES: MovesView,
+            VIEW_TYPES: TypesView,
+            VIEW_ABILITIES: AbilitiesView,
+            VIEW_ITEMS: ItemsView,
+            VIEW_STATUSES: StatusesView,
+            VIEW_ENCOUNTERS: EncountersView,
+            VIEW_TRAINERS: TrainersView,
+            VIEW_EVOLUTIONS: EvolutionsView,
+            VIEW_COMPARER: ComparerView,
+            VIEW_CALCULATOR: CalculatorView,
+            VIEW_SAFETY: SafetyView,
+            VIEW_EXPORT: ExportView,
+            VIEW_SETTINGS: SettingsView,
+            "project_picker": ProjectPickerView,
+        }
+
+        # (id, label, group) — same structure as sidebar.tsx NAV
+        self.nav_items: List[Dict[str, str]] = [
+            {"id": VIEW_DASHBOARD, "label": "Dashboard", "group": "Overview"},
+            {"id": VIEW_SPECIES, "label": "Pokémon", "group": "Content"},
+            {"id": VIEW_MOVES, "label": "Moves", "group": "Content"},
+            {"id": VIEW_TYPES, "label": "Types", "group": "Content"},
+            {"id": VIEW_ABILITIES, "label": "Abilities", "group": "Content"},
+            {"id": VIEW_ITEMS, "label": "Items", "group": "Content"},
+            {"id": VIEW_STATUSES, "label": "Status", "group": "Content"},
+            {"id": VIEW_ENCOUNTERS, "label": "Encounters", "group": "Content"},
+            {"id": VIEW_TRAINERS, "label": "Trainers", "group": "Content"},
+            {"id": VIEW_EVOLUTIONS, "label": "Evolution Chains", "group": "Tools"},
+            {"id": VIEW_COMPARER, "label": "Comparer", "group": "Tools"},
+            {"id": VIEW_CALCULATOR, "label": "Type Calculator", "group": "Tools"},
+            {"id": VIEW_SAFETY, "label": "Safety Center", "group": "Tools"},
+            {"id": VIEW_EXPORT, "label": "Export", "group": "Tools"},
+            {"id": VIEW_SETTINGS, "label": "Settings", "group": "Tools"},
+        ]
+
+    def _build_layout(self):
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        self._build_sidebar()
+        right = tk.Frame(self, bg=BG)
+        right.grid(row=0, column=1, rowspan=2, sticky="nsew")
+        right.grid_rowconfigure(1, weight=1)
+        right.grid_columnconfigure(0, weight=1)
+
+        self._build_topbar(right)
+        self.content = tk.Frame(right, bg=BG)
+        self.content.grid(row=1, column=0, sticky="nsew")
+        self._build_statusbar()
+
+    def _build_sidebar(self):
+        sidebar = tk.Frame(self, bg=SIDEBAR, width=230)
+        sidebar.grid(row=0, column=0, rowspan=2, sticky="nsew")
+        sidebar.grid_propagate(False)
+        sidebar.pack_propagate(False)
+        self.grid_rowconfigure(0, weight=0)
+        # force fixed width using a paned-like trick
+        sidebar.grid_columnconfigure(0, weight=1)
+
+        head = tk.Frame(sidebar, bg=SIDEBAR)
+        head.pack(fill="x", padx=14, pady=(14, 10))
+        PokeballIcon(head, 34).pack(side="left", padx=(0, 10))
+        titles = tk.Frame(head, bg=SIDEBAR)
+        titles.pack(side="left")
+        tk.Label(titles, text="PokéForge", bg=SIDEBAR, fg=FG,
+                 font=("DejaVu Sans", 15, "bold")).pack(anchor="w")
+        tk.Label(titles, text="EXPANSION EDITOR", bg=SIDEBAR, fg=MUTED,
+                 font=("DejaVu Sans", 7, "bold")).pack(anchor="w")
+
+        nav = tk.Frame(sidebar, bg=SIDEBAR)
+        nav.pack(fill="both", expand=True, padx=6)
+        self._nav_buttons: Dict[str, ttk.Button] = {}
+        groups: List[str] = []
+        for item in self.nav_items:
+            if item["group"] not in groups:
+                groups.append(item["group"])
+        for g in groups:
+            tk.Label(nav, text=g.upper(), bg=SIDEBAR, fg="#5c6378",
+                     font=("DejaVu Sans", 8, "bold")).pack(anchor="w", padx=10,
+                                                           pady=(10, 2))
+            for item in [i for i in self.nav_items if i["group"] == g]:
+                btn = ttk.Button(
+                    nav, text="  " + item["label"],
+                    style="SidebarNav.TButton",
+                    command=lambda vid=item["id"]: self.show_view(vid),
+                )
+                btn.pack(fill="x", pady=1)
+                self._nav_buttons[item["id"]] = btn
+
+        foot = tk.Frame(sidebar, bg=SIDEBAR)
+        foot.pack(fill="x", side="bottom", padx=14, pady=10)
+        tk.Label(foot, text="pokeemerald-expansion", bg=SIDEBAR, fg=MUTED,
+                 font=("DejaVu Sans", 8)).pack(anchor="w")
+        tk.Label(foot, text="v1.7+ compatible", bg=SIDEBAR, fg="#5c6378",
+                 font=("DejaVu Sans", 8)).pack(anchor="w")
+
+    def _build_topbar(self, parent):
+        bar = tk.Frame(parent, bg=BG, height=52, highlightthickness=1,
+                       highlightbackground=BORDER)
+        bar.grid(row=0, column=0, sticky="ew")
+        bar.grid_columnconfigure(2, weight=1)
+
+        left = tk.Frame(bar, bg=BG)
+        left.grid(row=0, column=0, sticky="w", padx=14, pady=8)
+        tk.Label(left, text="Project:", bg=BG, fg=MUTED, font=("DejaVu Sans", 9)).pack(side="left")
+        self.project_var = tk.StringVar()
+        self.project_combo = ttk.Combobox(left, textvariable=self.project_var,
+                                          state="readonly", width=26)
+        self.project_combo.pack(side="left", padx=(6, 0))
+        self.project_combo.bind("<<ComboboxSelected>>", self._on_project_selected)
+
+        ttk.Button(left, text="New project...", style="Primary.TButton",
+                   command=self.new_project_dialog).pack(side="left", padx=(10, 0))
+        ttk.Button(left, text="Manage", command=lambda: self.manage_projects()).pack(
+            side="left", padx=(6, 0))
+
+        middle = tk.Frame(bar, bg=BG)
+        middle.grid(row=0, column=1, sticky="w", padx=16)
+        self.safety_badge = tk.Label(middle, text="", font=("DejaVu Sans", 8, "bold"),
+                                     padx=10, pady=2)
+        self.safety_badge.pack()
+        self.build_badge = tk.Label(middle, text="", font=("DejaVu Sans", 8, "bold"),
+                                    padx=10, pady=2)
+        self.build_badge.pack(pady=(3, 0))
+
+        right = tk.Frame(bar, bg=BG)
+        right.grid(row=0, column=3, sticky="e", padx=14)
+        ttk.Button(right, text=" Command palette (Ctrl+K)",
+                   command=self.open_command_palette).pack()
+
+    def _build_statusbar(self):
+        bar = tk.Frame(self, bg=SURFACE, height=26, highlightthickness=1,
+                       highlightbackground=BORDER)
+        bar.grid(row=2, column=1, sticky="ew")
+        self.status_label = tk.Label(bar, text="Ready", bg=SURFACE, fg=MUTED,
+                                     font=("DejaVu Sans", 8))
+        self.status_label.pack(side="left", padx=12)
+        tk.Label(bar, text="PokéForge Desktop · Python/Tkinter",
+                 bg=SURFACE, fg="#5c6378", font=("DejaVu Sans", 8)).pack(side="right", padx=12)
+
+    # ------------------------------------------------------------------
+    # Navigation
+    # ------------------------------------------------------------------
+
+    def show_view(self, view_id: str):
+        if not self.current_project_id and view_id not in (VIEW_SETTINGS, "project_picker"):
+            view_id = "project_picker"
+        self.current_view_id = view_id
+        for vid, btn in self._nav_buttons.items():
+            btn.configure(style="SidebarNavActive.TButton" if vid == view_id
+                          else "SidebarNav.TButton")
+        for w in self.content.winfo_children():
+            w.destroy()
+        cls = self.view_classes.get(view_id)
+        if cls:
+            view = cls(self.content, self)
+            view.pack(fill="both", expand=True)
+        self._refresh_topbar()
+
+    def reload_view(self):
+        self.show_view(self.current_view_id)
+
+    def navigate(self, view_id: str):
+        self.show_view(view_id)
+
+    # ------------------------------------------------------------------
+    # Project management
+    # ------------------------------------------------------------------
+
+    @property
+    def project(self) -> Optional[Dict[str, Any]]:
+        if not self.current_project_id:
+            return None
+        return self.db.get_project(self.current_project_id)
+
+    def set_project(self, project_id: Optional[str]):
+        self.current_project_id = project_id
+        if project_id:
+            self.db.set_setting("current_project_id", project_id)
+        self.show_view(VIEW_DASHBOARD if project_id else "project_picker")
+
+    def _on_project_selected(self, _event=None):
+        projects = self.db.list_projects()
+        for p in projects:
+            if p["name"] == self.project_var.get():
+                self.set_project(p["id"])
+                return
+
+    def _refresh_topbar(self):
+        projects = self.db.list_projects()
+        self.project_combo.configure(values=[p["name"] for p in projects])
+        project = self.project
+        if project:
+            self.project_var.set(project["name"])
+        else:
+            self.project_var.set("")
+        # safety + build badges
+        if project:
+            counts = self.db.project_counts(project["id"])
+            safe = counts.get("backups", 0) > 0
+            self.safety_badge.configure(
+                text="o %d backups" % counts.get("backups", 0),
+                bg="#123f33" if safe else "#452311",
+                fg=SUCCESS if safe else WARNING,
+            )
+            checks = self.db.list_build_checks(project["id"], limit=1)
+            if checks:
+                ok = checks[0]["ok"]
+                self.build_badge.configure(
+                    text="o build %s" % ("PASS" if ok else "FAIL"),
+                    bg="#123f33" if ok else "#451a1a",
+                    fg=SUCCESS if ok else DANGER,
+                )
+            else:
+                self.build_badge.configure(text="o no build yet", bg=SURFACE_2, fg=MUTED)
+        else:
+            self.safety_badge.configure(text="", bg=BG)
+            self.build_badge.configure(text="", bg=BG)
+
+    def manage_projects(self):
+        self.show_view("project_picker")
+
+    def new_project_dialog(self):
+        from .project_picker import NewProjectWizard
+        NewProjectWizard(self, self)
+
+    def _suggest_seed(self):
+        if messagebox.askyesno(
+            "Welcome to PokéForge",
+            "No projects yet.\n\nCreate the demo project \"Axolote Demo Hack\" "
+            "(2 Pokémon, 1 move, 1 type, 1 ability, 1 item, 1 status, "
+            "5 encounters, 2 trainers)?",
+            parent=self,
+        ):
+            p = seed_demo_project(self.db)
+            self.set_project(p["id"])
+            self.toast("Demo project created", "success")
+        else:
+            self.show_view("project_picker")
+
+    # ------------------------------------------------------------------
+    # Toast / status
+    # ------------------------------------------------------------------
+
+    def toast(self, message: str, kind: str = "info"):
+        Toast(self, message, kind)
+
+    def set_status(self, text: str):
+        self.status_label.configure(text=text)
+
+    # ------------------------------------------------------------------
+    # Command palette (Ctrl+K)
+    # ------------------------------------------------------------------
+
+    def open_command_palette(self):
+        palette = tk.Toplevel(self)
+        palette.title("Command palette")
+        palette.overrideredirect(True)
+        palette.configure(bg=SURFACE)
+        palette.transient(self)
+        palette.grab_set()
+        w, h = 520, 380
+        x = self.winfo_rootx() + (self.winfo_width() - w) // 2
+        y = self.winfo_rooty() + 90
+        palette.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        palette.resizable(False, False)
+
+        entry_var = tk.StringVar()
+        entry = ttk.Entry(palette, textvariable=entry_var, font=("DejaVu Sans", 12))
+        entry.pack(fill="x", padx=14, pady=(14, 8))
+        entry.focus_set()
+
+        commands = self._palette_commands()
+        listbox = tk.Listbox(palette, bg=SURFACE_2, fg=FG, selectbackground=PRIMARY,
+                             selectforeground="#ffffff", relief="flat",
+                             highlightthickness=0, font=("DejaVu Sans", 10),
+                             activestyle="none")
+        listbox.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        hint = tk.Label(palette, text="^v navigate · Enter run · Esc close",
+                        bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 8))
+        hint.pack(pady=(0, 10))
+
+        filtered: List[Dict[str, Any]] = []
+
+        def refresh_list(*_):
+            nonlocal filtered
+            q = entry_var.get().lower().strip()
+            filtered = [c for c in commands if q in c["label"].lower()]
+            listbox.delete(0, "end")
+            for c in filtered:
+                listbox.insert("end", c["label"])
+
+        def run_command(_event=None):
+            sel = listbox.curselection()
+            if not sel and filtered:
+                sel = (0,)
+            if sel:
+                cmd = filtered[sel[0]]
+                palette.destroy()
+                cmd["handler"]()
+
+        def move(_event=None):
+            sel = listbox.curselection()
+            if not sel:
+                listbox.selection_set(0)
+                return
+            idx = sel[0]
+            if _event.keysym == "Down":
+                idx = min(idx + 1, len(filtered) - 1)
+            elif _event.keysym == "Up":
+                idx = max(idx - 1, 0)
+            listbox.selection_clear(0, "end")
+            listbox.selection_set(idx)
+            listbox.see(idx)
+
+        entry_var.trace_add("write", refresh_list)
+        listbox.bind("<Double-Button-1>", run_command)
+        listbox.bind("<Return>", run_command)
+        entry.bind("<Return>", run_command)
+        entry.bind("<Down>", move)
+        entry.bind("<Up>", move)
+        palette.bind("<Escape>", lambda e: palette.destroy())
+        refresh_list()
+
+    def _palette_commands(self) -> List[Dict[str, Any]]:
+        cmds: List[Dict[str, Any]] = []
+        for item in self.nav_items:
+            cmds.append({
+                "label": "Go to %s" % item["label"],
+                "handler": (lambda vid=item["id"]: self.show_view(vid)),
+            })
+        cmds.append({"label": "New project...",
+                     "handler": lambda: self.new_project_dialog()})
+        cmds.append({"label": "Manage projects",
+                     "handler": lambda: self.show_view("project_picker")})
+        if self.current_project_id:
+            cmds.append({"label": "Run build check",
+                         "handler": lambda: self.show_view(VIEW_SAFETY)})
+            cmds.append({"label": "Create backup",
+                         "handler": self._quick_backup})
+            cmds.append({"label": "Seed demo project",
+                         "handler": self._quick_seed})
+        return cmds
+
+    def _quick_backup(self):
+        project = self.project
+        if project:
+            self.db.create_backup(project["id"], "Manual backup")
+            self.toast("Backup created", "success")
+            self._refresh_topbar()
+
+    def _quick_seed(self):
+        if messagebox.askyesno("Seed demo project",
+                               "Create demo project \"Axolote Demo Hack\"?",
+                               parent=self):
+            p = seed_demo_project(self.db)
+            self.set_project(p["id"])
+            self.toast("Demo project created", "success")
+
+
+def run() -> None:
+    app = PokeForgeApp()
+    app.mainloop()

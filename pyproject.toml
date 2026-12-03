@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pokeforge-desktop"
+version = "1.0.0"
+description = "Native desktop port of PokeForge — a custom Pokémon editor for pokeemerald-expansion"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "PokeForge Desktop contributors" }]
+keywords = ["pokemon", "pokeemerald", "romhacking", "game-modding", "desktop"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Intended Audience :: Developers",
+    "Topic :: Games/Entertainment",
+]
+# No runtime dependencies — Python stdlib only (tkinter, sqlite3, ...).
+
+[project.optional-dependencies]
+build = ["nuitka>=2.0"]
+dev = []
+
+[project.scripts]
+pokeforge = "pokeforge.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["pokeforge*"]
+
+[tool.nuitka]
+# Mirrors build-linux.sh for people who build with `python -m nuitka`
+onefile = true
+enable-plugin = "tk-inter"
+include-package = ["pokeforge"]
+windows-console-mode = "disable"
+output-filename = "pokeforge"

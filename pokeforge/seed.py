@@ -1,0 +1,192 @@
+# PokeForge — demo data seeder (port of scripts/seed.ts)
+# Creates a demo project with sample custom content:
+# 1 type, 1 ability, 1 move, 1 item, 1 status, 2 Pokémon,
+# 5 wild encounters and 2 trainers.
+
+from __future__ import annotations
+
+import json
+from typing import Dict, Any
+
+from .db import Database
+
+
+def seed_demo_project(db: Database, name: str = "Axolote Demo Hack") -> Dict[str, Any]:
+    # Wipe any previous demo project with the same name
+    for p in db.list_projects():
+        if p["name"] == name:
+            db.delete_project(p["id"])
+
+    project = db.create_project(
+        name=name,
+        description="Sample project showcasing PokeForge's custom-content workflow.",
+        base_path=None,
+        expansion_version="1.15.2",
+    )
+    pid = project["id"]
+    db.update_project(pid, {
+        "next_species_id": 1526, "next_move_id": 921, "next_type_id": 21,
+        "next_ability_id": 301, "next_item_id": 5010, "next_status_id": 9,
+    })
+
+    db.create_entity("types", pid, {
+        "constant_name": "TYPE_COSMIC", "type_id": 20, "name": "Cosmic",
+        "description": "A type from beyond the stars. Strong against Psychic and Dragon.",
+        "color_hex": "#9333EA", "icon_emoji": None,
+        "offensive_matrix": json.dumps({
+            "TYPE_PSYCHIC": 2, "TYPE_DRAGON": 2, "TYPE_STEEL": 0.5, "TYPE_DARK": 0.5,
+        }),
+        "defensive_matrix": json.dumps({
+            "TYPE_DARK": 2, "TYPE_GHOST": 2, "TYPE_PSYCHIC": 0.5, "TYPE_FAIRY": 0.5,
+        }),
+    })
+
+    db.create_entity("abilities", pid, {
+        "constant_name": "ABILITY_STARCALLER", "ability_id": 300, "name": "Starcaller",
+        "description": "Boosts the power of Cosmic-type moves by 50%.",
+        "effect_flags": json.dumps(["ABILITY_FLAG_TYPE_BOOST"]),
+        "battle_script": "BattleScript_AbilityStarcaller",
+    })
+
+    db.create_entity("moves", pid, {
+        "constant_name": "MOVE_NEBULA_STRIKE", "move_id": 920, "name": "Nebula Strike",
+        "description": "The user fires a beam of cosmic energy. May lower the target's Sp. Def.",
+        "effect": "EFFECT_SP_DEF_DOWN", "power": 90, "type": "TYPE_COSMIC",
+        "category": "CATEGORY_SPECIAL", "target": "MOVE_TARGET_SELECTED",
+        "pp": 10, "accuracy": 100, "priority": 0, "crit_stage": 0,
+        "flags": json.dumps([
+            "MOVE_FLAG_MAKES_CONTACT", "MOVE_FLAG_PROTECT_AFFECTED",
+            "MOVE_FLAG_MIRROR_MOVE_AFFECTED",
+        ]),
+        "battle_script": "BattleScript_NebulaStrike",
+    })
+
+    db.create_entity("items", pid, {
+        "constant_name": "ITEM_STARDUST_ORB", "item_id": 5001, "name": "Stardust Orb",
+        "description": "A glowing orb that boosts Cosmic-type moves. Holdable.",
+        "pocket": "POCKET_ITEMS", "price": 4000, "effect": "ITEM_EFFECT_HOLD",
+        "hold_effect": "HOLD_EFFECT_TYPE_BOOST", "fling_power": 30, "importance": 0,
+        "category": "ITEM_CATEGORY_ITEMS", "is_tm": 0, "tm_move_constant": None,
+    })
+
+    db.create_entity("statuses", pid, {
+        "constant_name": "STATUS_STARSTRUCK", "status_id": 8, "name": "Starstruck",
+        "description": "The Pokémon is dazed by cosmic light. Evasion reduced each turn.",
+        "category": "volatile", "is_volatile": 1,
+        "battle_script": "BattleScript_StarstruckApply", "icon_emoji": None,
+        "color_hex": "#A855F7",
+    })
+
+    db.create_entity("species", pid, {
+        "constant_name": "SPECIES_STELLUXE", "species_id": 1524, "species_name": "Stelluxe",
+        "national_dex_num": 1524, "hoenn_dex_num": 411, "category_name": "Nebula",
+        "description": "Born from the heart of a dying star, Stelluxe drifts through space "
+                       "absorbing cosmic energy. Its glow can be seen from miles away.",
+        "base_hp": 95, "base_attack": 60, "base_defense": 85, "base_speed": 105,
+        "base_sp_attack": 130, "base_sp_defense": 110,
+        "ev_yield_hp": 0, "ev_yield_attack": 0, "ev_yield_defense": 0,
+        "ev_yield_speed": 0, "ev_yield_sp_attack": 3, "ev_yield_sp_defense": 0,
+        "types": json.dumps(["TYPE_COSMIC", "TYPE_PSYCHIC"]),
+        "catch_rate": 3, "exp_yield": 255, "gender_ratio": 255, "egg_cycles": 120,
+        "friendship": 0, "growth_rate": "GROWTH_SLOW",
+        "egg_groups": json.dumps(["EGG_GROUP_NO_EGGS_DISCOVERABLE", "EGG_GROUP_NONE"]),
+        "abilities": json.dumps(["ABILITY_STARCALLER", "ABILITY_LEVITATE", "ABILITY_NONE"]),
+        "body_color": "BODY_COLOR_PURPLE", "no_flip": 0, "height": 12, "weight": 450,
+        "front_anim_id": "ANIM_V_JOLT", "back_anim_id": "BACK_ANIM_CONCAVE_ARC_SMALL",
+        "cry_id": "CRY_MEW", "flags": json.dumps(["isMythical"]),
+        "learnset_moves": [
+            {"level": 1, "move_constant": "MOVE_CONFUSION"},
+            {"level": 1, "move_constant": "MOVE_NEBULA_STRIKE"},
+            {"level": 8, "move_constant": "MOVE_PSYBEAM"},
+            {"level": 16, "move_constant": "MOVE_LIGHT_SCREEN"},
+            {"level": 24, "move_constant": "MOVE_PSYCHIC"},
+            {"level": 32, "move_constant": "MOVE_CALM_MIND"},
+            {"level": 40, "move_constant": "MOVE_RECOVER"},
+            {"level": 48, "move_constant": "MOVE_FUTURE_SIGHT"},
+            {"level": 56, "move_constant": "MOVE_NEBULA_STRIKE"},
+        ],
+        "evolutions": [],
+    })
+
+    db.create_entity("species", pid, {
+        "constant_name": "SPECIES_EMBRIX", "species_id": 1525, "species_name": "Embrix",
+        "national_dex_num": 1525, "hoenn_dex_num": None, "category_name": "Ember",
+        "description": "A small lizard whose tail-flame burns hotter when it is happy.",
+        "base_hp": 45, "base_attack": 65, "base_defense": 40, "base_speed": 70,
+        "base_sp_attack": 60, "base_sp_defense": 40,
+        "ev_yield_hp": 0, "ev_yield_attack": 0, "ev_yield_defense": 0,
+        "ev_yield_speed": 1, "ev_yield_sp_attack": 0, "ev_yield_sp_defense": 0,
+        "types": json.dumps(["TYPE_FIRE"]),
+        "catch_rate": 45, "exp_yield": 62, "gender_ratio": 31, "egg_cycles": 20,
+        "friendship": 70, "growth_rate": "GROWTH_MEDIUM_SLOW",
+        "egg_groups": json.dumps(["EGG_GROUP_MONSTER", "EGG_GROUP_DRAGON"]),
+        "abilities": json.dumps(["ABILITY_BLAZE", "ABILITY_SOLAR_POWER", "ABILITY_NONE"]),
+        "body_color": "BODY_COLOR_RED", "no_flip": 0, "height": 6, "weight": 85,
+        "front_anim_id": "ANIM_V_SHAKE", "back_anim_id": "BACK_ANIM_H_SLIDE",
+        "cry_id": "CRY_CHARMANDER", "flags": json.dumps([]),
+        "learnset_moves": [
+            {"level": 1, "move_constant": "MOVE_SCRATCH"},
+            {"level": 1, "move_constant": "MOVE_EMBER"},
+            {"level": 7, "move_constant": "MOVE_GROWL"},
+            {"level": 10, "move_constant": "MOVE_FLAME_WHEEL"},
+            {"level": 16, "move_constant": "MOVE_BITE"},
+            {"level": 22, "move_constant": "MOVE_FLAMETHROWER"},
+        ],
+        "evolutions": [
+            {"method": "EVO_LEVEL", "param": "16", "target_species": "SPECIES_STELLUXE"},
+        ],
+    })
+
+    encounters = [
+        ("MAP_B101_ROUTE101", "Route 101", "grass", "SPECIES_EMBRIX", 2, 5, 20, None, None),
+        ("MAP_B101_ROUTE101", "Route 101", "grass", "SPECIES_POOCHYENA", 2, 4, 20, None, None),
+        ("MAP_B102_ROUTE102", "Route 102", "grass", "SPECIES_EMBRIX", 6, 9, 10, None, None),
+        ("MAP_B103_ROUTE103", "Route 103", "water", "SPECIES_TENTACOOL", 10, 20, 30, None, None),
+        ("MAP_B103_ROUTE103", "Route 103", "fishing_old", "SPECIES_MAGIKARP", 5, 10, 70,
+         "ITEM_STARDUST_ORB", None),
+    ]
+    for map_label, location, method, species, min_l, max_l, rate, held, form in encounters:
+        db.create_entity("encounters", pid, {
+            "map_label": map_label, "location": location, "method": method,
+            "species_constant": species, "min_level": min_l, "max_level": max_l,
+            "encounter_rate": rate, "held_item_constant": held, "form_id": form,
+        })
+
+    db.create_entity("trainers", pid, {
+        "trainer_class": "TRAINER_CLASS_YOUNGSTER", "trainer_name": "Joey",
+        "intro_text": "My Stelluxe is the best!",
+        "defeat_text": "How did my legendary lose?",
+        "rematch_defeat_text": None, "rematch_num": 0, "party_size": 1,
+        "ai_flags": json.dumps(["AI_FLAG_CHECK_BAD_MOVE"]),
+        "double_battle": 0, "items": json.dumps([]),
+        "party": [
+            {"species_constant": "SPECIES_STELLUXE", "level": 30, "iv": 15,
+             "ability_constant": "ABILITY_STARCALLER", "held_item_constant": "ITEM_STARDUST_ORB",
+             "gender": None, "nature_constant": "NATURE_MODEST", "is_shiny": True,
+             "moves": ["MOVE_NEBULA_STRIKE", "MOVE_PSYCHIC", "MOVE_CALM_MIND", "MOVE_RECOVER"],
+             "ball_constant": None, "form_id": None},
+        ],
+    })
+
+    db.create_entity("trainers", pid, {
+        "trainer_class": "TRAINER_CLASS_GYM_LEADER", "trainer_name": "Flannery",
+        "intro_text": "I've been waiting for a challenger like you!",
+        "defeat_text": "You are too strong...",
+        "rematch_defeat_text": "I need to train more.", "rematch_num": 1, "party_size": 2,
+        "ai_flags": json.dumps(["AI_FLAG_CHECK_BAD_MOVE", "AI_FLAG_CHECK_VIABILITY", "AI_FLAG_TRY_TO_FAINT"]),
+        "double_battle": 0, "items": json.dumps(["ITEM_HYPER_POTION"]),
+        "party": [
+            {"species_constant": "SPECIES_EMBRIX", "level": 24, "iv": 20,
+             "ability_constant": "ABILITY_BLAZE", "held_item_constant": None,
+             "gender": "F", "nature_constant": "NATURE_ADAMANT", "is_shiny": False,
+             "moves": ["MOVE_FLAMETHROWER", "MOVE_BITE", "MOVE_FLAME_WHEEL", "MOVE_GROWL"],
+             "ball_constant": None, "form_id": None},
+            {"species_constant": "SPECIES_TORKOAL", "level": 26, "iv": 20,
+             "ability_constant": "ABILITY_WHITE_SMOKE", "held_item_constant": None,
+             "gender": None, "nature_constant": "NATURE_BOLD", "is_shiny": False,
+             "moves": ["MOVE_OVERHEAT", "MOVE_PROTECT", "MOVE_BODY_SLAM", "MOVE_ATTRACT"],
+             "ball_constant": None, "form_id": None},
+        ],
+    })
+
+    return db.get_project(pid)
