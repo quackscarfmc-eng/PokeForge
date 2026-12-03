@@ -1,7 +1,6 @@
 # PokéForge Desktop
 
-A **native Python desktop application** — a full port of
-[quackscarfmc-eng/PokeForge](https://github.com/quackscarfmc-eng/PokeForge)
+A **native Python desktop application** — a full rewrite of the old
 (Next.js + Prisma web app) for creating custom Pokémon content in
 [pokeemerald-expansion](https://github.com/rh-hideout/pokeemerald-expansion).
 
@@ -145,7 +144,6 @@ tests/                      logic + GUI smoke tests
 
 ## Credits
 
-- Original web app: [quackscarfmc-eng/PokeForge](https://github.com/quackscarfmc-eng/PokeForge)
 - Target engine: [rh-hideout/pokeemerald-expansion](https://github.com/rh-hideout/pokeemerald-expansion)
 - This is a fan-made tool for Pokémon ROM hacking. Pokémon is a trademark of
   Nintendo / Creatures Inc. / GAME FREAK inc.
