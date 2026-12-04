@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import tkinter as tk
 from tkinter import ttk
@@ -10,6 +11,8 @@ from typing import Any, Dict
 
 from ...services import apply_engine, build_check as build_check_service
 from ...services import projects as project_mgr
+from ...services import smart_builder as smart_builder_service
+from ..build_progress import BuildProgressDialog
 from ..theme import (BG, BORDER, DANGER, FG, MUTED, PRIMARY, SUCCESS, SURFACE, SURFACE_2,
                      WARNING)
 from ..widgets import ConfirmDialog, PageHeader, stat_pill
@@ -22,16 +25,19 @@ class SafetyView(tk.Frame):
         self.checking = False
         PageHeader(
             self, "Safety Center",
-            "Validate your content with build checks, and roll back with backups.",
+            "Build checks, smart-build auto-repairs, and rollbacks with backups.",
             actions=[
                 ttk.Button(self, text="+ Create backup", style="Primary.TButton",
                            command=self.on_backup),
-                ttk.Button(self, text=">> Run build check", command=self.on_build_check),
+                ttk.Button(self, text="Smart build (auto-fix)", style="Primary.TButton",
+                           command=self.on_smart_build),
+                ttk.Button(self, text="Run build check", command=self.on_build_check),
             ],
         ).pack(fill="x", padx=24, pady=(20, 8))
 
         self.status_line = tk.Label(self, text="", bg=BG, fg=MUTED,
-                                    font=("DejaVu Sans", 9))
+                                    font=("DejaVu Sans", 9), wraplength=900,
+                                    justify="left")
         self.status_line.pack(anchor="w", padx=24)
 
         split = tk.Frame(self, bg=BG)
@@ -94,8 +100,14 @@ class SafetyView(tk.Frame):
             badge.pack(side="left", padx=(8, 8), pady=6)
             info = tk.Frame(row, bg=SURFACE_2)
             info.pack(side="left", fill="x", expand=True, pady=4)
-            tk.Label(info, text="%s  ·  %s" % (
-                c["created_at"][:19].replace("T", " "), c.get("triggered_by") or "manual"),
+            n_fixes = len(c.get("fixes") or [])
+            fix_note = "  ·  %d auto-fix" % n_fixes if n_fixes else ""
+            mode_note = ""
+            if c.get("triggered_by") == "smart-builder":
+                mode_note = "  ·  smart"
+            tk.Label(info, text="%s  ·  %s%s" % (
+                c["created_at"][:19].replace("T", " "),
+                c.get("triggered_by") or "manual", mode_note + fix_note),
                 bg=SURFACE_2, fg=FG, font=("DejaVu Sans", 8)).pack(anchor="w")
             tk.Label(info, text="%d errors · %d warnings · %dms" % (
                 len(c["errors"]), len(c["warnings"]), c["duration_ms"]),
@@ -171,43 +183,156 @@ class SafetyView(tk.Frame):
 
     # ------------------------------------------------------------------ actions
 
+    def _spawn_build_worker(self, dialog: BuildProgressDialog, run_callable,
+                            on_complete):
+        """Run a build service call on a worker thread, streaming events into
+        the live progress dialog.
+
+        Threading rules (the SQLite crash taught us to be strict here):
+          * the worker NEVER touches Tkinter - events and the completion
+            notice all go through the dialog's thread-safe queue;
+          * the Database hands the worker its own SQLite connection
+            (per-thread connections, WAL mode);
+          * on_complete runs on the UI thread from the dialog poller."""
+        db = self.app.db
+
+        def worker():
+            try:
+                result = run_callable()
+                dialog.emit("_complete", result=result)
+            except Exception as e:
+                dialog.emit("_complete", error=str(e))
+            finally:
+                # release this thread's SQLite connection promptly
+                try:
+                    db.close_thread_connection()
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True,
+                         name="pokeforge-build").start()
+
+    def on_smart_build(self):
+        """Smart build: diagnose -> fix -> rebuild until the ROM links or
+        nothing fixable remains. Streams everything into the live progress
+        window."""
+        if self.checking or not self.app.current_project_id:
+            return
+        self.checking = True
+        project = self.app.project or {}
+        cancel_event = threading.Event()
+
+        def complete(data):
+            self.checking = False
+            result = data.get("result")
+            if result is not None:
+                self._done_smart_build(result)
+            else:
+                self._fail_build_build_view(str(data.get("error")))
+
+        dlg = BuildProgressDialog(
+            self, title="Smart build - PokeForge",
+            subtitle="Project: %s" % project.get("name", ""),
+            on_cancel=cancel_event.set, on_complete=complete)
+        dlg.log_line("Smart build: pre-flight checks, then make + auto-fix "
+                     "loop (detect -> fix -> rebuild)", "note")
+        self.status_line.configure(
+            text="Smart build running - see the live progress window "
+                 "(a real make can take several minutes)", fg=WARNING)
+
+        def run():
+            return smart_builder_service.run_smart_build(
+                self.app.db, self.app.current_project_id,
+                prefer_make=True, on_event=dlg.emit, cancel=cancel_event)
+
+        self._spawn_build_worker(dlg, run, complete)
+
+    def _done_smart_build(self, result):
+        ok = result["ok"]
+        n_fixes = len([f for f in result["fixes"] if f.get("changed")])
+        n_err = len(result["errors"])
+        if result.get("cancelled"):
+            text = "Smart build cancelled after %d iteration(s)" % result["iterations"]
+            self.status_line.configure(text=text, fg=WARNING)
+            self.app.toast("Smart build cancelled", "info")
+        elif ok:
+            text = "Smart build PASSED after %d iteration(s), %d auto-fix(es) applied" % (
+                result["iterations"], n_fixes)
+            rom = result.get("rom") or {}
+            if rom.get("found"):
+                text += " - ROM %s (%.1f MB, %s/%s)" % (
+                    os.path.basename(rom["path"]), rom["size"] / 1048576.0,
+                    rom.get("title", "?"), rom.get("code", "?"))
+            self.status_line.configure(text=text, fg=SUCCESS)
+            self.app.toast("Smart build passed - %d auto-fix(es)" % n_fixes, "success")
+        else:
+            text = "Smart build stopped: %s - %d error(s) remain" % (
+                result.get("stop_reason") or "build failed", n_err)
+            self.status_line.configure(text=text, fg=DANGER)
+            self.app.toast("Smart build could not fix everything", "error")
+        self._render_checks()
+        self.app._refresh_topbar()
+
     def on_build_check(self):
         if self.checking or not self.app.current_project_id:
             return
         self.checking = True
+        project = self.app.project or {}
+        cancel_event = threading.Event()
+
+        def complete(data):
+            self.checking = False
+            result = data.get("result")
+            if result is None:
+                self._fail_build_build_view(str(data.get("error")))
+                return
+            ok = result["ok"]
+            n_err = len(result["errors"])
+            self.status_line.configure(
+                text=("Build check passed (%s)" % result["mode"]) if ok
+                else "Build failed with %d error(s) (%s)" % (n_err, result["mode"]),
+                fg=SUCCESS if ok else DANGER)
+            self.app.toast("Build check passed" if ok
+                           else "Build failed with %d error(s)" % n_err,
+                           "success" if ok else "error")
+            self._render_checks()
+            self.app._refresh_topbar()
+            # the plain check has no engine 'done' event - synthesize one so
+            # the dialog reaches a proper final state
+            dlg.emit("done", ok=ok, cancelled=False, fixes=[],
+                     iterations=1, errors=result.get("errors") or [],
+                     stop_reason=None if ok
+                     else "%d error(s) found by the check" % n_err,
+                     rom={"found": False},
+                     duration_ms=(result.get("check") or {}).get("duration_ms", 0))
+
+        dlg = BuildProgressDialog(
+            self, title="Build check - PokeForge",
+            subtitle="Project: %s (plain check - no auto-fixes)"
+                     % project.get("name", ""),
+            on_cancel=cancel_event.set, on_complete=complete)
         self.status_line.configure(
-            text="Running build check... (a real make can take several minutes)",
+            text="Build check running - see the live progress window",
             fg=WARNING)
-        project = self.app.project
 
-        def worker():
-            try:
-                result = build_check_service.run_build_check(
-                    self.app.db, self.app.current_project_id,
-                    prefer_make=True, triggered_by="manual")
-                self.after(0, lambda: self._done_build_check(result))
-            except Exception as e:
-                self.after(0, lambda: self._fail_build_check(str(e)))
+        def on_output(line, stream):
+            dlg.emit("make-output", line=line, stream=stream)
 
-        threading.Thread(target=worker, daemon=True).start()
+        def run():
+            return build_check_service.run_build_check(
+                self.app.db, self.app.current_project_id,
+                prefer_make=True, triggered_by="manual",
+                on_output=on_output, cancel=cancel_event)
 
-    def _done_build_check(self, result):
-        self.checking = False
-        ok = result["ok"]
-        n_err = len(result["errors"])
-        self.status_line.configure(
-            text=("Build check passed (%s)" % result["mode"]) if ok
-            else "Build failed with %d error(s) (%s)" % (n_err, result["mode"]),
-            fg=SUCCESS if ok else DANGER)
-        self.app.toast("Build check passed" if ok else "Build failed with %d error(s)" % n_err,
-                       "success" if ok else "error")
-        self._render_checks()
-        self.app._refresh_topbar()
+        self._spawn_build_worker(dlg, run, complete)
 
-    def _fail_build_check(self, message: str):
-        self.checking = False
-        self.status_line.configure(text="Build check failed to run: %s" % message, fg=DANGER)
+    def _fail_build_build_view(self, message: str):
+        """The worker crashed before producing a result (dialog already
+        shows the error through its fail() path)."""
+        self.status_line.configure(text="Build check failed to run: %s" % message,
+                                   fg=DANGER)
         self.app.toast("Build check failed to run", "error")
+        self._render_checks()
 
     def _show_check_details(self, check):
         win = tk.Toplevel(self)
@@ -240,6 +365,59 @@ class SafetyView(tk.Frame):
                 tk.Label(row, text="%s  %s" % (loc, msg), bg=BG, fg=FG,
                          wraplength=700, justify="left",
                          font=("DejaVu Sans", 9)).pack(side="left", fill="x", padx=8)
+
+        fixes = check.get("fixes") or []
+        fixes_frame = tk.Frame(nb, bg=BG)
+        nb.add(fixes_frame, text="Auto-fixes (%d)" % len(fixes))
+        if not fixes:
+            tk.Label(fixes_frame,
+                     text="No auto-fixes were needed in this build.",
+                     bg=BG, fg=MUTED, font=("DejaVu Sans", 9)).pack(padx=12, pady=10,
+                                                                    anchor="w")
+        else:
+            canvas = tk.Canvas(fixes_frame, bg=BG, highlightthickness=0)
+            scroll = ttk.Scrollbar(fixes_frame, orient="vertical", command=canvas.yview)
+            inner = tk.Frame(canvas, bg=BG)
+            inner.bind("<Configure>", lambda e: canvas.configure(
+                scrollregion=canvas.bbox("all")))
+            canvas.create_window((0, 0), window=inner, anchor="nw")
+            canvas.configure(yscrollcommand=scroll.set)
+            canvas.pack(side="left", fill="both", expand=True)
+            scroll.pack(side="right", fill="y")
+            for i, fix in enumerate(fixes, 1):
+                card = tk.Frame(inner, bg=SURFACE,
+                                highlightthickness=1, highlightbackground=BORDER)
+                card.pack(fill="x", padx=10, pady=5, anchor="w")
+                head = tk.Frame(card, bg=SURFACE)
+                head.pack(fill="x", padx=10, pady=(8, 2))
+                mark = "FIXED" if fix.get("changed") else "NOTED"
+                tk.Label(head, text=mark,
+                         bg="#123f33" if fix.get("changed") else "#3d3323",
+                         fg=SUCCESS if fix.get("changed") else WARNING,
+                         font=("DejaVu Sans", 8, "bold"), padx=6).pack(side="left")
+                tk.Label(head, text="#%d  %s" % (i, fix.get("fixer", "")),
+                         bg=SURFACE, fg=MUTED,
+                         font=("DejaVu Sans", 8)).pack(side="left", padx=8)
+                tk.Label(card, text=fix.get("title", ""), bg=SURFACE, fg=FG,
+                         font=("DejaVu Sans", 10, "bold"), wraplength=680,
+                         justify="left").pack(anchor="w", padx=10)
+                if fix.get("detail"):
+                    tk.Label(card, text=fix["detail"], bg=SURFACE, fg=MUTED,
+                             font=("DejaVu Sans", 9), wraplength=680,
+                             justify="left").pack(anchor="w", padx=10, pady=(2, 4))
+                if fix.get("files"):
+                    tk.Label(card, text="files: %s" % ", ".join(fix["files"]),
+                             bg=SURFACE, fg=PRIMARY,
+                             font=("DejaVu Sans", 8), wraplength=680,
+                             justify="left").pack(anchor="w", padx=10, pady=(0, 4))
+                if fix.get("guidance"):
+                    tk.Label(card, text="Hint: %s" % fix["guidance"], bg="#241d2e",
+                             fg=FG, font=("DejaVu Sans", 9), wraplength=660,
+                             justify="left").pack(anchor="w", fill="x", padx=10,
+                                                  pady=(0, 8), ipady=4)
+                if not fix.get("guidance"):
+                    card.pack_propagate(True)
+
         out_frame = tk.Frame(nb, bg=BG)
         nb.add(out_frame, text="Output")
         text = tk.Text(out_frame, bg="#101318", fg="#d8dee9", font=("DejaVu Sans Mono", 8),

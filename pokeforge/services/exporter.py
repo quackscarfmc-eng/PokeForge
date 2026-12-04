@@ -96,30 +96,13 @@ def export_code_bundle(db: Database, project_id: str) -> Dict[str, Any]:
     if trainers:
         trainer_texts = []
         for t in trainers:
-            t_camel = {
-                "trainerClass": t["trainer_class"], "trainerName": t["trainer_name"],
-                "introText": t.get("intro_text"), "defeatText": t.get("defeat_text"),
-                "rematchDefeatText": t.get("rematch_defeat_text"),
-                "rematchNum": t["rematch_num"], "partySize": t["party_size"],
-                "aiFlags": t.get("ai_flags") or [], "doubleBattle": bool(t["double_battle"]),
-                "items": t.get("items") or [],
-                "party": [
-                    {
-                        "speciesConstant": p["species_constant"], "level": p["level"],
-                        "iv": p["iv"], "abilityConstant": p.get("ability_constant"),
-                        "heldItemConstant": p.get("held_item_constant"),
-                        "gender": p.get("gender"), "natureConstant": p.get("nature_constant"),
-                        "isShiny": bool(p.get("is_shiny")), "moves": p.get("moves") or [],
-                        "ballConstant": p.get("ball_constant"), "formId": p.get("form_id"),
-                    }
-                    for p in (t.get("party") or [])
-                ],
-            }
-            trainer_texts.append(codegen.generate_trainer_code(t_camel))
+            t_row = dict(t)
+            t_row["party"] = t.get("party") or []
+            trainer_texts.append(codegen.generate_trainer_code(t_row))
         files.append({
-            "path": "patch/trainers.json",
-            "content": "[\n" + ",\n".join(trainer_texts) + "\n]",
-            "language": "json",
+            "path": "patch/trainers.party",
+            "content": "\n\n".join(trainer_texts),
+            "language": "text",
         })
 
     readme = (
@@ -351,8 +334,8 @@ def _import_move_records(db: Database, project_id: str, records: List[Dict[str, 
                 "effect": item.get("effect", "EFFECT_HIT"),
                 "power": item.get("power", 40),
                 "type": item.get("type", "TYPE_NORMAL"),
-                "category": item.get("category", "CATEGORY_PHYSICAL"),
-                "target": item.get("target", "MOVE_TARGET_SELECTED"),
+                "category": item.get("category", "DAMAGE_CATEGORY_PHYSICAL"),
+                "target": item.get("target", "TARGET_SELECTED"),
                 "pp": item.get("pp", 35),
                 "accuracy": item.get("accuracy", 100),
                 "priority": item.get("priority", 0),

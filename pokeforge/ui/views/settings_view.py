@@ -79,10 +79,29 @@ class SettingsView(tk.Frame):
             side="left", padx=(6, 0))
         ttk.Button(entry_row, text="Detect version", command=self._detect_version).pack(
             side="left", padx=(6, 0))
+        ttk.Button(entry_row, text="Sync IDs", command=self._sync_ids).pack(
+            side="left", padx=(6, 0))
         self.path_status = tk.Label(general, text="", bg=SURFACE, fg=MUTED,
                                     font=("DejaVu Sans", 8))
         self.path_status.pack(anchor="w", padx=14)
         self._check_path()
+
+        # starter-area distribution
+        dist = tk.Frame(general, bg=SURFACE, highlightthickness=1,
+                        highlightbackground=BORDER)
+        dist.pack(fill="x", padx=14, pady=(6, 4), ipady=2)
+        self.dist_var = tk.BooleanVar(value=bool(project.get("starter_area_distribution", 1)))
+        dist_row = tk.Frame(dist, bg=SURFACE)
+        dist_row.pack(fill="x", padx=10, pady=8)
+        cb = ttk.Checkbutton(dist_row, text="Starter-area distribution",
+                             variable=self.dist_var)
+        cb.pack(side="left")
+        tk.Label(dist_row,
+                 text="Every custom species is added to the Route 101/102/103 wild "
+                      "encounters and (up to 3) to the starter bag, so new content "
+                      "is playable right outside Littleroot Town.",
+                 bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 8), wraplength=520,
+                 justify="left").pack(side="left", padx=(10, 0))
 
         save_row = tk.Frame(general, bg=SURFACE)
         save_row.pack(anchor="e", padx=14, pady=(4, 12))
@@ -153,6 +172,21 @@ class SettingsView(tk.Frame):
         else:
             self.app.toast("Could not detect version (git tags unavailable)", "warning")
 
+    def _sync_ids(self):
+        """Read the checkout's constant headers and align next-id counters."""
+        path = self.vars["base_path"].get().strip()
+        if not path:
+            self.app.toast("Set a checkout path first", "warning")
+            return
+        ids = project_mgr.detect_next_ids(path)
+        if not ids:
+            self.app.toast("Could not parse IDs from the checkout", "warning")
+            return
+        for key, value in ids.items():
+            if key in self.vars:
+                self.vars[key].set(value)
+        self.app.toast("Synced %d next-ID counter(s) from checkout" % len(ids), "success")
+
     def on_save(self):
         try:
             fields = {
@@ -166,6 +200,7 @@ class SettingsView(tk.Frame):
                 "next_ability_id": int(self.vars["next_ability_id"].get()),
                 "next_item_id": int(self.vars["next_item_id"].get()),
                 "next_status_id": int(self.vars["next_status_id"].get()),
+                "starter_area_distribution": 1 if self.dist_var.get() else 0,
             }
             self.app.db.update_project(self.app.current_project_id, fields)
             self.app.toast("Project updated", "success")

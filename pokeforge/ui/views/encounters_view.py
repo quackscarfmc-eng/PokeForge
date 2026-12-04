@@ -6,7 +6,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any, Dict
 
-from ...constants import ENCOUNTER_METHODS
+from ...constants import ENCOUNTER_METHODS, WILD_MAP_BASE_LABELS
 from ...services import apply_engine
 from ..theme import BG, FG, MUTED, PRIMARY, SURFACE
 from ..widgets import EditorDialog, Form, PlanViewer
@@ -36,7 +36,7 @@ class EncountersView(EntityView):
 
     def default_data(self):
         return {
-            "map_label": "MAP_B101_ROUTE101",
+            "map_label": "MAP_ROUTE101",
             "location": "Route 101",
             "method": "grass",
             "species_constant": self.species_options()[0],
@@ -53,7 +53,8 @@ class EncountersView(EntityView):
     def make_editor(self, parent, row, data):
         initial = dict(data or row or {})
         fields = [
-            {"key": "map_label", "label": "Map label (MAP_*)", "kind": "entry", "mono": True},
+            {"key": "map_label", "label": "Map", "kind": "combo",
+             "values": sorted(WILD_MAP_BASE_LABELS.keys())},
             {"key": "location", "label": "Location name", "kind": "entry"},
             {"key": "method", "label": "Method", "kind": "combo", "values": ENCOUNTER_METHODS},
             {"key": "species_constant", "label": "Species", "kind": "combo",

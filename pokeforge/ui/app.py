@@ -227,7 +227,7 @@ class PokeForgeApp(tk.Tk):
     # Navigation
     # ------------------------------------------------------------------
 
-    def show_view(self, view_id: str):
+    def show_view(self, view_id: str, run_smart: bool = False):
         if not self.current_project_id and view_id not in (VIEW_SETTINGS, "project_picker"):
             view_id = "project_picker"
         self.current_view_id = view_id
@@ -240,6 +240,8 @@ class PokeForgeApp(tk.Tk):
         if cls:
             view = cls(self.content, self)
             view.pack(fill="both", expand=True)
+            if run_smart and hasattr(view, "on_smart_build"):
+                self.after(150, view.on_smart_build)
         self._refresh_topbar()
 
     def reload_view(self):
@@ -421,6 +423,8 @@ class PokeForgeApp(tk.Tk):
         if self.current_project_id:
             cmds.append({"label": "Run build check",
                          "handler": lambda: self.show_view(VIEW_SAFETY)})
+            cmds.append({"label": "Smart build (auto-fix)",
+                         "handler": lambda: self.show_view(VIEW_SAFETY, run_smart=True)})
             cmds.append({"label": "Create backup",
                          "handler": self._quick_backup})
             cmds.append({"label": "Seed demo project",

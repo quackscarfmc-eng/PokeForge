@@ -135,9 +135,109 @@ def create_project_for_checkout(db, name: str, checkout_path: str, description: 
             "Not a pokeemerald-expansion checkout (missing Makefile / src tree):\n%s" % checkout_path
         )
     version = detect_expansion_version(checkout_path)
-    return db.create_project(
+    project = db.create_project(
         name=name,
         description=description,
         base_path=checkout_path,
         expansion_version=version,
     )
+    # align next-id counters with the actual checkout
+    ids = detect_next_ids(checkout_path)
+    if ids:
+        db.update_project(project["id"], ids)
+    return db.get_project(project["id"])
+
+
+# ---------------------------------------------------------------------------
+# Next-id detection from a real checkout (current expansion layout)
+# ---------------------------------------------------------------------------
+
+
+def _read(path: str) -> str:
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def _parse_enum_values(text: str, stop_at: str = None) -> dict:
+    """Track C enum member values: explicit ints, aliases to earlier members
+    and implicit increments. Stops after `stop_at` when given."""
+    values: dict = {}
+    prev = -1
+    pat = re.compile(r"^\s*([A-Z][A-Z0-9_]*)\s*(?:=\s*([A-Za-z0-9_]+))?\s*,(?:\s*//.*)?$")
+    for line in text.splitlines():
+        if line.strip().startswith(("//", "#")):
+            continue
+        m = pat.match(line)
+        if not m:
+            continue
+        name, val = m.group(1), m.group(2)
+        if val is None:
+            prev += 1
+        elif val.isdigit():
+            prev = int(val)
+        else:
+            prev = values.get(val, prev + 1)
+        values[name] = prev
+        if stop_at and name == stop_at:
+            break
+    return values
+
+
+def detect_next_ids(base_path: str) -> dict:
+    """Parse the checkout's constant headers to find the next free numeric
+    ids for custom species / moves / types / abilities / items.
+
+    Returns a dict of {next_species_id, next_move_id, next_type_id,
+    next_ability_id, next_item_id} (only keys that could be detected).
+    """
+    out: dict = {}
+    if not base_path or not os.path.isdir(base_path):
+        return out
+
+    def header(rel):
+        try:
+            return _read(os.path.join(base_path, *rel))
+        except OSError:
+            return None
+
+    # species: value of SPECIES_CUSTOM_START inside the enum
+    text = header(["include", "constants", "species.h"])
+    if text:
+        values = _parse_enum_values(text, stop_at="SPECIES_CUSTOM_END")
+        custom_start = values.get("SPECIES_CUSTOM_START")
+        if isinstance(custom_start, int):
+            out["next_species_id"] = custom_start + 1
+
+    # moves: value the MOVES_COUNT_DYNAMAX marker resolves to
+    text = header(["include", "constants", "moves.h"])
+    if text:
+        values = _parse_enum_values(text, stop_at="MOVES_COUNT_DYNAMAX")
+        count = values.get("MOVES_COUNT_DYNAMAX")
+        if isinstance(count, int) and count > 0:
+            out["next_move_id"] = count
+
+    # types: enum Type in include/constants/pokemon.h
+    text = header(["include", "constants", "pokemon.h"])
+    if text:
+        values = _parse_enum_values(text, stop_at="NUMBER_OF_MON_TYPES")
+        stellar = values.get("TYPE_STELLAR")
+        if isinstance(stellar, int):
+            out["next_type_id"] = stellar + 1
+
+    # abilities: value of the ABILITIES_COUNT_GEN9 marker
+    text = header(["include", "constants", "abilities.h"])
+    if text:
+        values = _parse_enum_values(text, stop_at="ABILITIES_COUNT_GEN9")
+        count = values.get("ABILITIES_COUNT_GEN9")
+        if isinstance(count, int) and count > 0:
+            out["next_ability_id"] = count
+
+    # items: value of the ITEMS_COUNT marker
+    text = header(["include", "constants", "items.h"])
+    if text:
+        values = _parse_enum_values(text, stop_at="ITEMS_COUNT")
+        count = values.get("ITEMS_COUNT")
+        if isinstance(count, int) and count > 0:
+            out["next_item_id"] = count
+
+    return out

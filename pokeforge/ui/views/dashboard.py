@@ -295,7 +295,7 @@ class DashboardView(tk.Frame):
         backups = self.app.db.list_backups(self.app.current_project_id, limit=5)
         checks = self.app.db.list_build_checks(self.app.current_project_id, limit=5)
         items = ([("backup", b["label"], b["created_at"],
-                   ("%s %s" % (b.get("entity_type"), b.get("entity_constant")).strip()
+                   (("%s %s" % (b.get("entity_type"), b.get("entity_constant"))).strip()
                     if b.get("entity_type") else "Manual snapshot")) for b in backups] +
                  [("build", "Build passed" if c["ok"] else "Build failed", c["created_at"],
                    "%d errors · %dms" % (len(c["errors"]), c["duration_ms"])) for c in checks])

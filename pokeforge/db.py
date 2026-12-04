@@ -8,14 +8,15 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 APP_NAME = "PokeForge"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # ---------------------------------------------------------------------------
 # Schema
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS projects (
     next_ability_id INTEGER NOT NULL DEFAULT 300,
     next_item_id INTEGER NOT NULL DEFAULT 5001,
     next_status_id INTEGER NOT NULL DEFAULT 8,
+    starter_area_distribution INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -139,6 +141,7 @@ CREATE TABLE IF NOT EXISTS moves (
     priority INTEGER NOT NULL DEFAULT 0,
     crit_stage INTEGER NOT NULL DEFAULT 0,
     flags TEXT NOT NULL DEFAULT '[]',
+    additional_effects TEXT,
     battle_script TEXT,
     contest_type TEXT,
     created_at TEXT NOT NULL,
@@ -378,7 +381,7 @@ SPECIES_CAMEL = {
 
 JSON_COLUMNS = {
     "species": ["types", "egg_groups", "abilities", "flags"],
-    "moves": ["flags"],
+    "moves": ["flags", "additional_effects"],
     "types": ["offensive_matrix", "defensive_matrix"],
     "abilities": ["effect_flags"],
     "trainers": ["ai_flags", "items"],
@@ -400,7 +403,8 @@ CAMEL_MAPS = {
         "description": "description", "effect": "effect", "power": "power",
         "type": "type", "category": "category", "target": "target", "pp": "pp",
         "accuracy": "accuracy", "priority": "priority", "crit_stage": "critStage",
-        "flags": "flags", "battle_script": "battleScript", "contest_type": "contestType",
+        "flags": "flags", "additional_effects": "additionalEffects",
+        "battle_script": "battleScript", "contest_type": "contestType",
     },
     "types": {
         "constant_name": "constantName", "type_id": "typeId", "name": "name",
@@ -520,22 +524,142 @@ def camel_to_row(entity: str, data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 class Database:
-    """SQLite-backed repository for all PokeForge entities."""
+    """SQLite-backed repository for all PokeForge entities.
+
+    Thread-safe by design: SQLite connections may only be used from the
+    thread that created them, and the app runs builds/checks on worker
+    threads while the UI keeps reading. Every thread therefore gets its
+    own connection to the same file (WAL mode lets them run concurrently).
+    All repository methods transparently use the calling thread's
+    connection, so a Database instance created on the UI thread can be
+    handed to a worker thread - the bug this fixes was:
+
+        SQLite objects created in a thread can only be used in that
+        same thread.
+    """
 
     def __init__(self, path: Optional[str] = None):
         self.path = path or default_db_path()
+        self._lock = threading.Lock()
+        self._local = threading.local()
+        self._registry: List[Tuple[int, sqlite3.Connection]] = []
+        self._closed = False
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        self.conn = sqlite3.connect(self.path)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(SCHEMA_SQL)
-        self.conn.execute(
+        # bootstrap the schema once, on the creating thread's connection
+        conn = self._new_conn()
+        conn.executescript(SCHEMA_SQL)
+        self._migrate()
+        conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
             (str(SCHEMA_VERSION),),
         )
-        self.conn.commit()
+        conn.commit()
+
+    # -- connection management ------------------------------------------------
+
+    @property
+    def _is_memory(self) -> bool:
+        return self.path in (":memory:", "")
+
+    def _new_conn(self) -> sqlite3.Connection:
+        """Open (and register) a connection for the CURRENT thread."""
+        if self._is_memory:
+            # One shared connection for :memory: (used by tests): there is no
+            # file to reopen, so threads must share it.
+            conn = sqlite3.connect(":memory:", check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            with self._lock:
+                self._local.conn = conn
+                self._registry.append((threading.get_ident(), conn))
+            return conn
+        conn = sqlite3.connect(self.path)  # thread-local by default
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        with self._lock:
+            self._local.conn = conn
+            self._registry.append((threading.get_ident(), conn))
+            self._prune_locked()
+        return conn
+
+    def _prune_locked(self) -> None:
+        """Drop connections owned by threads that have exited (caller holds
+        the lock). Their handles are simply released - GC closes them."""
+        alive = {t.ident for t in threading.enumerate()}
+        keep: List[Tuple[int, sqlite3.Connection]] = []
+        for ident, conn in self._registry:
+            if ident == threading.get_ident() or ident in alive:
+                keep.append((ident, conn))
+        self._registry = keep
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """The calling thread's connection (created on first use)."""
+        if self._closed:
+            raise sqlite3.ProgrammingError("database is closed")
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._new_conn()
+        return conn
 
     def close(self) -> None:
-        self.conn.close()
+        """Close every open connection. Only connections owned by live
+        threads can be closed here; the rest are dropped for GC."""
+        with self._lock:
+            registry = list(self._registry)
+            self._registry = []
+            self._closed = True
+        for _ident, conn in registry:
+            try:
+                conn.close()
+            except sqlite3.ProgrammingError:
+                # belongs to another (live) thread - let GC reclaim it
+                pass
+
+    def close_thread_connection(self) -> None:
+        """Close the calling thread's connection (worker threads can call
+        this when they finish to release file handles promptly).
+
+        IMPORTANT: never replace self._local here - threading.local() is
+        shared by all threads, so a replacement would silently detach every
+        OTHER thread's cached connection. An orphaned connection that holds
+        an open write transaction would then deadlock all writers until
+        garbage collection. Only this thread's slot is cleared."""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.ProgrammingError:
+                pass
+            self._local.conn = None  # clears ONLY this thread's slot
+        with self._lock:
+            ident = threading.get_ident()
+            self._registry = [(i, c) for (i, c) in self._registry if i != ident]
+
+    def _migrate(self) -> None:
+        """Idempotent migrations for databases created by older versions."""
+        cols = {r["name"] for r in self._query("PRAGMA table_info(projects)")}
+        if "starter_area_distribution" not in cols:
+            self.conn.execute(
+                "ALTER TABLE projects ADD COLUMN starter_area_distribution "
+                "INTEGER NOT NULL DEFAULT 1"
+            )
+            self.conn.commit()
+        move_cols = {r["name"] for r in self._query("PRAGMA table_info(moves)")}
+        if "additional_effects" not in move_cols:
+            self.conn.execute("ALTER TABLE moves ADD COLUMN additional_effects TEXT")
+            self.conn.commit()
+        # smart builder: auto-fix audit trail on build checks
+        bc_cols = {r["name"] for r in self._query("PRAGMA table_info(build_checks)")}
+        for col, decl in (("fixes_json", "TEXT NOT NULL DEFAULT '[]'"),
+                          ("build_mode", "TEXT NOT NULL DEFAULT ''"),
+                          ("iterations", "INTEGER NOT NULL DEFAULT 0")):
+            if col not in bc_cols:
+                self.conn.execute(
+                    "ALTER TABLE build_checks ADD COLUMN %s %s" % (col, decl)
+                )
+                self.conn.commit()
 
     # -- low-level helpers --------------------------------------------------
 
@@ -591,7 +715,7 @@ class Database:
         allowed = {
             "name", "description", "base_path", "expansion_version",
             "next_species_id", "next_move_id", "next_type_id", "next_ability_id",
-            "next_item_id", "next_status_id",
+            "next_item_id", "next_status_id", "starter_area_distribution",
         }
         sets, params = [], []
         for k, v in fields.items():
@@ -1019,16 +1143,20 @@ class Database:
         warnings: List[str],
         duration_ms: int,
         triggered_by: str = "manual",
+        fixes: Optional[List[Dict[str, Any]]] = None,
+        build_mode: str = "",
+        iterations: int = 0,
     ) -> Dict[str, Any]:
         cid = new_id()
         self.conn.execute(
             "INSERT INTO build_checks(id, project_id, ok, returncode, stdout, stderr,"
-            " errors_json, warnings_json, duration_ms, triggered_by, created_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            " errors_json, warnings_json, duration_ms, triggered_by, created_at,"
+            " fixes_json, build_mode, iterations)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 cid, project_id, 1 if ok else 0, returncode, stdout, stderr,
                 json.dumps(errors), json.dumps(warnings), duration_ms, triggered_by,
-                now_iso(),
+                now_iso(), json.dumps(fixes or []), build_mode, iterations,
             ),
         )
         self.conn.commit()
@@ -1042,5 +1170,8 @@ class Database:
         for r in rows:
             r["errors"] = json.loads(r.pop("errors_json") or "[]")
             r["warnings"] = json.loads(r.pop("warnings_json") or "[]")
+            r["fixes"] = json.loads(r.pop("fixes_json") or "[]")
+            r["build_mode"] = r.pop("build_mode") or ""
+            r["iterations"] = r.pop("iterations") or 0
             r["ok"] = bool(r["ok"])
         return rows

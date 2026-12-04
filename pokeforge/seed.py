@@ -1,7 +1,9 @@
 # PokeForge — demo data seeder (port of scripts/seed.ts)
-# Creates a demo project with sample custom content:
-# 1 type, 1 ability, 1 move, 1 item, 1 status, 2 Pokémon,
-# 5 wild encounters and 2 trainers.
+# Creates the "Axolote Demo Hack" project with sample custom content:
+# 1 type, 1 ability, 1 move, 1 item, 1 status, 2 Pokémon, 5 wild encounters
+# and 2 trainers — all using constants and graphics that exist in the
+# CURRENT pokeemerald-expansion, so the project compiles against a real
+# checkout as soon as one is bound.
 
 from __future__ import annotations
 
@@ -19,18 +21,23 @@ def seed_demo_project(db: Database, name: str = "Axolote Demo Hack") -> Dict[str
 
     project = db.create_project(
         name=name,
-        description="Sample project showcasing PokeForge's custom-content workflow.",
+        description="Sample project showcasing PokeForge's custom-content workflow. "
+                    "Bind a pokeemerald-expansion checkout, apply the content and run "
+                    "a build check to get a playable ROM with Stelluxe and Embrix "
+                    "waiting on Route 101.",
         base_path=None,
-        expansion_version="1.15.2",
+        expansion_version=None,
     )
     pid = project["id"]
+    # Defaults match current expansion master (SPECIES_CUSTOM_START = 1572,
+    # ...); these are re-synced from the real checkout when one is bound.
     db.update_project(pid, {
-        "next_species_id": 1526, "next_move_id": 921, "next_type_id": 21,
-        "next_ability_id": 301, "next_item_id": 5010, "next_status_id": 9,
+        "next_species_id": 1573, "next_move_id": 950, "next_type_id": 21,
+        "next_ability_id": 321, "next_item_id": 875, "next_status_id": 9,
     })
 
     db.create_entity("types", pid, {
-        "constant_name": "TYPE_COSMIC", "type_id": 20, "name": "Cosmic",
+        "constant_name": "TYPE_COSMIC", "type_id": 21, "name": "Cosmic",
         "description": "A type from beyond the stars. Strong against Psychic and Dragon.",
         "color_hex": "#9333EA", "icon_emoji": None,
         "offensive_matrix": json.dumps({
@@ -42,46 +49,50 @@ def seed_demo_project(db: Database, name: str = "Axolote Demo Hack") -> Dict[str
     })
 
     db.create_entity("abilities", pid, {
-        "constant_name": "ABILITY_STARCALLER", "ability_id": 300, "name": "Starcaller",
+        "constant_name": "ABILITY_STARCALLER", "ability_id": 321, "name": "Starcaller",
         "description": "Boosts the power of Cosmic-type moves by 50%.",
-        "effect_flags": json.dumps(["ABILITY_FLAG_TYPE_BOOST"]),
-        "battle_script": "BattleScript_AbilityStarcaller",
+        "effect_flags": json.dumps(["type_boost"]),
+        "battle_script": None,
     })
 
     db.create_entity("moves", pid, {
-        "constant_name": "MOVE_NEBULA_STRIKE", "move_id": 920, "name": "Nebula Strike",
+        "constant_name": "MOVE_NEBULA_STRIKE", "move_id": 950, "name": "Nebula Strike",
         "description": "The user fires a beam of cosmic energy. May lower the target's Sp. Def.",
-        "effect": "EFFECT_SP_DEF_DOWN", "power": 90, "type": "TYPE_COSMIC",
-        "category": "CATEGORY_SPECIAL", "target": "MOVE_TARGET_SELECTED",
+        "effect": "EFFECT_HIT", "power": 90, "type": "TYPE_COSMIC",
+        "category": "DAMAGE_CATEGORY_SPECIAL", "target": "TARGET_SELECTED",
         "pp": 10, "accuracy": 100, "priority": 0, "crit_stage": 0,
-        "flags": json.dumps([
-            "MOVE_FLAG_MAKES_CONTACT", "MOVE_FLAG_PROTECT_AFFECTED",
-            "MOVE_FLAG_MIRROR_MOVE_AFFECTED",
-        ]),
-        "battle_script": "BattleScript_NebulaStrike",
+        "flags": json.dumps([]),
+        "additional_effects": json.dumps({
+            "moveEffect": "MOVE_EFFECT_STAT_MINUS", "spDef": 1, "chance": 20,
+        }),
+        "battle_script": None,
     })
 
     db.create_entity("items", pid, {
-        "constant_name": "ITEM_STARDUST_ORB", "item_id": 5001, "name": "Stardust Orb",
-        "description": "A glowing orb that boosts Cosmic-type moves. Holdable.",
-        "pocket": "POCKET_ITEMS", "price": 4000, "effect": "ITEM_EFFECT_HOLD",
-        "hold_effect": "HOLD_EFFECT_TYPE_BOOST", "fling_power": 30, "importance": 0,
+        "constant_name": "ITEM_STARDUST_ORB", "item_id": 875, "name": "Stardust Orb",
+        "description": "A glowing orb from beyond the stars. Collectors pay well for it.",
+        "pocket": "POCKET_ITEMS", "price": 4000, "effect": "ITEM_USE_BAG_MENU",
+        "hold_effect": "HOLD_EFFECT_NONE", "fling_power": 30, "importance": 0,
         "category": "ITEM_CATEGORY_ITEMS", "is_tm": 0, "tm_move_constant": None,
     })
 
     db.create_entity("statuses", pid, {
-        "constant_name": "STATUS_STARSTRUCK", "status_id": 8, "name": "Starstruck",
-        "description": "The Pokémon is dazed by cosmic light. Evasion reduced each turn.",
+        "constant_name": "STATUS_STARSTRUCK", "status_id": 9, "name": "Starstruck",
+        "description": "The Pokemon is dazed by cosmic light. Evasion reduced each turn.",
         "category": "volatile", "is_volatile": 1,
-        "battle_script": "BattleScript_StarstruckApply", "icon_emoji": None,
+        "battle_script": None, "icon_emoji": None,
         "color_hex": "#A855F7",
     })
 
+    # Stelluxe — cosmic starfish; reuses Staryu's sprites so the base
+    # compiles with zero new graphics assets.
     db.create_entity("species", pid, {
-        "constant_name": "SPECIES_STELLUXE", "species_id": 1524, "species_name": "Stelluxe",
-        "national_dex_num": 1524, "hoenn_dex_num": 411, "category_name": "Nebula",
-        "description": "Born from the heart of a dying star, Stelluxe drifts through space "
-                       "absorbing cosmic energy. Its glow can be seen from miles away.",
+        "constant_name": "SPECIES_STELLUXE", "species_id": 1573,
+        "species_name": "Stelluxe", "national_dex_num": None, "hoenn_dex_num": None,
+        "category_name": "Nebula",
+        "description": "Born from the heart of a dying star, Stelluxe drifts "
+                       "through space absorbing cosmic energy. Its glow can be "
+                       "seen from miles away.",
         "base_hp": 95, "base_attack": 60, "base_defense": 85, "base_speed": 105,
         "base_sp_attack": 130, "base_sp_defense": 110,
         "ev_yield_hp": 0, "ev_yield_attack": 0, "ev_yield_defense": 0,
@@ -89,10 +100,15 @@ def seed_demo_project(db: Database, name: str = "Axolote Demo Hack") -> Dict[str
         "types": json.dumps(["TYPE_COSMIC", "TYPE_PSYCHIC"]),
         "catch_rate": 3, "exp_yield": 255, "gender_ratio": 255, "egg_cycles": 120,
         "friendship": 0, "growth_rate": "GROWTH_SLOW",
-        "egg_groups": json.dumps(["EGG_GROUP_NO_EGGS_DISCOVERABLE", "EGG_GROUP_NONE"]),
+        "egg_groups": json.dumps(["EGG_GROUP_NO_EGGS_DISCOVERED"]),
         "abilities": json.dumps(["ABILITY_STARCALLER", "ABILITY_LEVITATE", "ABILITY_NONE"]),
         "body_color": "BODY_COLOR_PURPLE", "no_flip": 0, "height": 12, "weight": 450,
-        "front_anim_id": "ANIM_V_JOLT", "back_anim_id": "BACK_ANIM_CONCAVE_ARC_SMALL",
+        "front_pic_symbol": "gMonFrontPic_Staryu", "back_pic_symbol": "gMonBackPic_Staryu",
+        "icon_symbol": "gMonIcon_Staryu", "footprint_symbol": "gMonFootprint_Staryu",
+        "palette_symbol": "gMonPalette_Staryu", "shiny_palette_symbol": "gMonShinyPalette_Staryu",
+        "front_anim_id": "ANIM_TWIST_TWICE", "back_anim_id": "BACK_ANIM_DIP_RIGHT_SIDE",
+        "front_pic_width": 40, "front_pic_height": 48,
+        "back_pic_width": 56, "back_pic_height": 56,
         "cry_id": "CRY_MEW", "flags": json.dumps(["isMythical"]),
         "learnset_moves": [
             {"level": 1, "move_constant": "MOVE_CONFUSION"},
@@ -108,10 +124,13 @@ def seed_demo_project(db: Database, name: str = "Axolote Demo Hack") -> Dict[str
         "evolutions": [],
     })
 
+    # Embrix — fire lizard starter companion; reuses Charmander's sprites.
     db.create_entity("species", pid, {
-        "constant_name": "SPECIES_EMBRIX", "species_id": 1525, "species_name": "Embrix",
-        "national_dex_num": 1525, "hoenn_dex_num": None, "category_name": "Ember",
-        "description": "A small lizard whose tail-flame burns hotter when it is happy.",
+        "constant_name": "SPECIES_EMBRIX", "species_id": 1574,
+        "species_name": "Embrix", "national_dex_num": None, "hoenn_dex_num": None,
+        "category_name": "Ember",
+        "description": "A small lizard whose tail-flame burns hotter when it is "
+                       "happy. It follows the scent of adventure.",
         "base_hp": 45, "base_attack": 65, "base_defense": 40, "base_speed": 70,
         "base_sp_attack": 60, "base_sp_defense": 40,
         "ev_yield_hp": 0, "ev_yield_attack": 0, "ev_yield_defense": 0,
@@ -122,7 +141,12 @@ def seed_demo_project(db: Database, name: str = "Axolote Demo Hack") -> Dict[str
         "egg_groups": json.dumps(["EGG_GROUP_MONSTER", "EGG_GROUP_DRAGON"]),
         "abilities": json.dumps(["ABILITY_BLAZE", "ABILITY_SOLAR_POWER", "ABILITY_NONE"]),
         "body_color": "BODY_COLOR_RED", "no_flip": 0, "height": 6, "weight": 85,
-        "front_anim_id": "ANIM_V_SHAKE", "back_anim_id": "BACK_ANIM_H_SLIDE",
+        "front_pic_symbol": "gMonFrontPic_Charmander", "back_pic_symbol": "gMonBackPic_Charmander",
+        "icon_symbol": "gMonIcon_Charmander", "footprint_symbol": "gMonFootprint_Charmander",
+        "palette_symbol": "gMonPalette_Charmander", "shiny_palette_symbol": "gMonShinyPalette_Charmander",
+        "front_anim_id": "ANIM_V_JUMPS_SMALL", "back_anim_id": "BACK_ANIM_CONCAVE_ARC_SMALL",
+        "front_pic_width": 48, "front_pic_height": 48,
+        "back_pic_width": 48, "back_pic_height": 48,
         "cry_id": "CRY_CHARMANDER", "flags": json.dumps([]),
         "learnset_moves": [
             {"level": 1, "move_constant": "MOVE_SCRATCH"},
@@ -138,11 +162,11 @@ def seed_demo_project(db: Database, name: str = "Axolote Demo Hack") -> Dict[str
     })
 
     encounters = [
-        ("MAP_B101_ROUTE101", "Route 101", "grass", "SPECIES_EMBRIX", 2, 5, 20, None, None),
-        ("MAP_B101_ROUTE101", "Route 101", "grass", "SPECIES_POOCHYENA", 2, 4, 20, None, None),
-        ("MAP_B102_ROUTE102", "Route 102", "grass", "SPECIES_EMBRIX", 6, 9, 10, None, None),
-        ("MAP_B103_ROUTE103", "Route 103", "water", "SPECIES_TENTACOOL", 10, 20, 30, None, None),
-        ("MAP_B103_ROUTE103", "Route 103", "fishing_old", "SPECIES_MAGIKARP", 5, 10, 70,
+        ("MAP_ROUTE101", "Route 101", "grass", "SPECIES_EMBRIX", 2, 4, 20, None, None),
+        ("MAP_ROUTE101", "Route 101", "grass", "SPECIES_POOCHYENA", 2, 4, 20, None, None),
+        ("MAP_ROUTE102", "Route 102", "grass", "SPECIES_EMBRIX", 6, 9, 10, None, None),
+        ("MAP_ROUTE103", "Route 103", "water", "SPECIES_TENTACOOL", 10, 20, 30, None, None),
+        ("MAP_ROUTE103", "Route 103", "fishing_old", "SPECIES_MAGIKARP", 5, 10, 70,
          "ITEM_STARDUST_ORB", None),
     ]
     for map_label, location, method, species, min_l, max_l, rate, held, form in encounters:
@@ -169,7 +193,7 @@ def seed_demo_project(db: Database, name: str = "Axolote Demo Hack") -> Dict[str
     })
 
     db.create_entity("trainers", pid, {
-        "trainer_class": "TRAINER_CLASS_GYM_LEADER", "trainer_name": "Flannery",
+        "trainer_class": "TRAINER_CLASS_LEADER", "trainer_name": "Flannery",
         "intro_text": "I've been waiting for a challenger like you!",
         "defeat_text": "You are too strong...",
         "rematch_defeat_text": "I need to train more.", "rematch_num": 1, "party_size": 2,

@@ -178,6 +178,13 @@ def apply_theme(root: tk.Tk) -> ttk.Style:
     # Progressbar
     style.configure("Horizontal.TProgressbar", background=PRIMARY, troughcolor=SURFACE_2,
                     bordercolor=SURFACE_2, lightcolor=PRIMARY, darkcolor=PRIMARY)
+    # state variants for the live build progress window
+    style.configure("Success.Horizontal.TProgressbar", background=SUCCESS,
+                    troughcolor=SURFACE_2, bordercolor=SURFACE_2, lightcolor=SUCCESS,
+                    darkcolor=SUCCESS)
+    style.configure("Warning.Horizontal.TProgressbar", background=WARNING,
+                    troughcolor=SURFACE_2, bordercolor=SURFACE_2, lightcolor=WARNING,
+                    darkcolor=WARNING)
 
     # Separator
     style.configure("TSeparator", background=BORDER)

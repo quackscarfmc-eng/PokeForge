@@ -1,7 +1,13 @@
 # PokeForge — code generators for pokeemerald-expansion
-# Python port of src/lib/poke-codegen.ts
-# Produces C-header / JSON snippets that the user copies into their project,
-# plus the full change-plan markdown.
+# Python port of src/lib/poke-codegen.ts, rewritten to target the CURRENT
+# pokeemerald-expansion master layout (enum markers, per-file species info,
+# moves_info.h / abilities.h / items.h tables, trainers.party syntax).
+#
+# The generators produce two things:
+#   1. section-tagged snippets ("// ---- N. file ----") used for the change
+#      plan preview and the code-package export;
+#   2. precise entry builders (species_info_entry, move_info_entry, ...)
+#      shared with the apply engine, which patches the real checkout.
 
 from __future__ import annotations
 
@@ -19,8 +25,11 @@ from .constants import (
     GROWTH_RATES,
     MOVE_CATEGORIES,
     MOVE_EFFECTS,
+    MOVE_FLAGS,
     MOVE_TARGETS,
     POKEMON_TYPES,
+    STARTER_AREA_MAPS,
+    WILD_MAP_BASE_LABELS,
 )
 
 # ---------------------------------------------------------------------------
@@ -38,25 +47,6 @@ def constant_to_folder(constant: str) -> str:
     return re.sub(r"^SPECIES_", "", constant).lower()
 
 
-def compound_string(text: str, per_line: int = 22) -> str:
-    words = text.split()
-    lines: List[str] = []
-    cur = ""
-    for w in words:
-        if len((cur + " " + w).strip()) > per_line:
-            lines.append(cur.strip())
-            cur = w
-        else:
-            cur = (cur + " " + w).strip()
-    if cur:
-        lines.append(cur.strip())
-    out_lines = []
-    for line in lines:
-        body = ('"%s\\n"' % line).ljust(2)
-        out_lines.append("_" + body)
-    return "\n    ".join(out_lines)
-
-
 def _esc(text: Optional[str]) -> str:
     return (text or "").replace('"', '\\"')
 
@@ -68,441 +58,676 @@ def _get(data: Dict[str, Any], key: str, default: Any = None) -> Any:
     return v
 
 
+def _c_text_lines(text: str, width: int = 32) -> str:
+    """Wrap free text into C string literal lines ('...\\n" "...\\n')."""
+    words = (text or "").split()
+    lines: List[str] = []
+    cur = ""
+    for w in words:
+        if len((cur + " " + w).strip()) > width and cur:
+            lines.append(cur.strip())
+            cur = w
+        else:
+            cur = (cur + " " + w).strip()
+    if cur:
+        lines.append(cur.strip())
+    if not lines:
+        lines = ["..."]
+    return "\n".join('"%s\\n"' % _esc(line) for line in lines)
+
+
 # ---------------------------------------------------------------------------
-# Species code generator
+# Graphics templates — custom species reuse an existing mon's sprites until
+# real art is added, which keeps the base compiling with zero new assets.
+# Values mirror the template species' entry (modern, non-GBA style sizes).
+# ---------------------------------------------------------------------------
+
+GRAPHICS_TEMPLATES: Dict[str, Dict[str, Any]] = {
+    "Mudkip": {
+        "front_pic": "gMonFrontPic_Mudkip", "front_w": 40, "front_h": 40, "front_y": 13,
+        "back_pic": "gMonBackPic_Mudkip", "back_w": 48, "back_h": 48, "back_y": 10,
+        "palette": "gMonPalette_Mudkip", "shiny_palette": "gMonShinyPalette_Mudkip",
+        "icon": "gMonIcon_Mudkip", "icon_pal_index": 0, "footprint": "Mudkip",
+        "front_anim": "ANIM_CIRCULAR_STRETCH_TWICE", "back_anim": "BACK_ANIM_H_SLIDE",
+    },
+    "Charmander": {
+        "front_pic": "gMonFrontPic_Charmander", "front_w": 48, "front_h": 48, "front_y": 10,
+        "back_pic": "gMonBackPic_Charmander", "back_w": 48, "back_h": 48, "back_y": 9,
+        "palette": "gMonPalette_Charmander", "shiny_palette": "gMonShinyPalette_Charmander",
+        "icon": "gMonIcon_Charmander", "icon_pal_index": 0, "footprint": "Charmander",
+        "front_anim": "ANIM_V_JUMPS_SMALL", "back_anim": "BACK_ANIM_CONCAVE_ARC_SMALL",
+    },
+    "Staryu": {
+        "front_pic": "gMonFrontPic_Staryu", "front_w": 40, "front_h": 48, "front_y": 11,
+        "back_pic": "gMonBackPic_Staryu", "back_w": 56, "back_h": 56, "back_y": 6,
+        "palette": "gMonPalette_Staryu", "shiny_palette": "gMonShinyPalette_Staryu",
+        "icon": "gMonIcon_Staryu", "icon_pal_index": 2, "footprint": "Staryu",
+        "front_anim": "ANIM_TWIST_TWICE", "back_anim": "BACK_ANIM_DIP_RIGHT_SIDE",
+    },
+    "Mew": {
+        "front_pic": "gMonFrontPic_Mew", "front_w": 64, "front_h": 64, "front_y": 0,
+        "back_pic": "gMonBackPic_Mew", "back_w": 64, "back_h": 64, "back_y": 0,
+        "palette": "gMonPalette_Mew", "shiny_palette": "gMonShinyPalette_Mew",
+        "icon": "gMonIcon_Mew", "icon_pal_index": 0, "footprint": "Mew",
+        "front_anim": "ANIM_CIRCULAR_VIBRATE", "back_anim": "BACK_ANIM_NONE",
+    },
+    "Abra": {
+        "front_pic": "gMonFrontPic_Abra", "front_w": 48, "front_h": 48, "front_y": 9,
+        "back_pic": "gMonBackPic_Abra", "back_w": 48, "back_h": 48, "back_y": 5,
+        "palette": "gMonPalette_Abra", "shiny_palette": "gMonShinyPalette_Abra",
+        "icon": "gMonIcon_Abra", "icon_pal_index": 0, "footprint": "Abra",
+        "front_anim": "ANIM_H_DIP", "back_anim": "BACK_ANIM_H_VIBRATE",
+    },
+}
+
+DEFAULT_GFX_TEMPLATE = "Mudkip"
+
+
+def resolve_gfx(s: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve graphics values for a species dict (camelCase keys). When the
+    species reuses a known template mon's front pic, the template's
+    coordinates and palette indexes are inherited; anything the species sets
+    explicitly wins. Falls back to the default template otherwise."""
+    tpl = None
+    fp = _get(s, "frontPicSymbol")
+    if fp:
+        for candidate in GRAPHICS_TEMPLATES.values():
+            if candidate["front_pic"] == fp:
+                tpl = candidate
+                break
+    if tpl is None:
+        tpl = GRAPHICS_TEMPLATES[DEFAULT_GFX_TEMPLATE]
+    out = dict(tpl)
+    if _get(s, "frontPicSymbol"):
+        out["front_pic"] = _get(s, "frontPicSymbol")
+    if _get(s, "backPicSymbol"):
+        out["back_pic"] = _get(s, "backPicSymbol")
+    if _get(s, "paletteSymbol"):
+        out["palette"] = _get(s, "paletteSymbol")
+    if _get(s, "shinyPaletteSymbol"):
+        out["shiny_palette"] = _get(s, "shinyPaletteSymbol")
+    if _get(s, "iconSymbol"):
+        out["icon"] = _get(s, "iconSymbol")
+    fp = _get(s, "footprintSymbol")
+    if fp:
+        out["footprint"] = re.sub(r"^gMonFootprint_", "", fp)
+    if _get(s, "frontPicWidth") and _get(s, "frontPicHeight"):
+        out["front_w"] = int(_get(s, "frontPicWidth"))
+        out["front_h"] = int(_get(s, "frontPicHeight"))
+    if _get(s, "backPicWidth") and _get(s, "backPicHeight"):
+        out["back_w"] = int(_get(s, "backPicWidth"))
+        out["back_h"] = int(_get(s, "backPicHeight"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Species — real SpeciesInfo entry (src/data/pokemon/species_info/…)
 # ---------------------------------------------------------------------------
 
 
-def generate_species_code(
-    s: Dict[str, Any],
-    learnset: Optional[List[Dict[str, Any]]] = None,
-    evolutions: Optional[List[Dict[str, Any]]] = None,
-) -> str:
-    learnset = learnset or []
-    evolutions = evolutions or []
-
-    def gv(key, default):
-        return _get(s, key, default)
-
+def species_info_entry(s: Dict[str, Any], learnset: List[Dict[str, Any]],
+                       evolutions: List[Dict[str, Any]]) -> str:
+    """One gSpeciesInfo[] designated initializer in the CURRENT expansion
+    format (see e.g. src/data/pokemon/species_info/gen_3_families.h)."""
     constant_name = s["constantName"]
-    bare = constant_name.replace("SPECIES_", "")
-    folder = constant_to_folder(constant_name)
-    pascal = to_pascal_case(bare)
-    symbol = "gMonFrontPic_" + pascal
-    back_symbol = "gMonBackPic_" + pascal
-    palette_symbol = "gMonPalette_" + pascal
-    shiny_symbol = "gMonShinyPalette_" + pascal
-    icon_symbol = "gMonIcon_" + pascal
-    footprint_macro = "FOOTPRINT(" + pascal + ")"
-    learnset_symbol = "s" + pascal + "LevelUpLearnset"
-    teachable_symbol = "s" + pascal + "TeachableLearnset"
 
-    s_types: List[str] = list(gv("types", []) or [])
-    if len(s_types) == 1:
-        types = s_types + ["TYPE_NONE"]
+    s_types: List[str] = [t for t in (_get(s, "types", []) or []) if t]
+    types = "MON_TYPES(%s)" % ", ".join(s_types[:2]) if s_types else "MON_TYPES(TYPE_NONE)"
+
+    s_eggs: List[str] = [g for g in (_get(s, "eggGroups", []) or []) if g
+                         and g != "EGG_GROUP_NONE"]
+    if not s_eggs:
+        s_eggs = ["EGG_GROUP_NO_EGGS_DISCOVERED"]
+    egg_groups = "MON_EGG_GROUPS(%s)" % ", ".join(s_eggs[:2])
+
+    s_abilities: List[str] = list(_get(s, "abilities", []) or [])
+    abilities = (s_abilities + ["ABILITY_NONE"] * 3)[:3]
+
+    gender_ratio = int(_get(s, "genderRatio", 127) or 0)
+    if gender_ratio >= 255:
+        gender_str = "MON_GENDERLESS"
+    elif gender_ratio <= 0:
+        gender_str = "PERCENT_FEMALE(0)"
     else:
-        types = s_types[:2]
-    if len(types) < 2:
-        types = types + ["TYPE_NONE"] * (2 - len(types))
+        gender_str = "PERCENT_FEMALE(%g)" % (round(gender_ratio * 100 / 254, 1))
 
-    s_eggs: List[str] = list(gv("eggGroups", []) or [])
-    if len(s_eggs) == 1:
-        egg_groups = s_eggs + ["EGG_GROUP_NONE"]
-    else:
-        egg_groups = s_eggs[:2]
-    if len(egg_groups) < 2:
-        egg_groups = egg_groups + ["EGG_GROUP_NONE"] * (2 - len(egg_groups))
+    gfx = resolve_gfx(s)
 
-    s_abilities: List[str] = list(gv("abilities", []) or [])
-    if len(s_abilities) >= 3:
-        abilities = s_abilities[:3]
-    else:
-        abilities = s_abilities + ["ABILITY_NONE"] * (3 - len(s_abilities))
-
-    description = gv("description", None) or "A mysterious creature."
-    desc_lines = "\n".join(
-        '    _("%s\\n")' % line.replace('"', '\\"')
-        for line in description.split("\n")
-    )
-
-    if learnset:
-        learnset_str = "\n".join(
-            "    LEVEL_UP_MOVE(%s, %s)," % (
-                int(l["level"]),
-                l.get("moveConstant", l.get("move_constant", "")),
-            )
-            for l in learnset
-        )
-    else:
-        learnset_str = "    LEVEL_UP_MOVE(1, MOVE_TACKLE),"
-
+    evolutions = evolutions or []
     if evolutions:
-        evo_str = ",\n".join(
-            "    EVOLUTION({%s, %s, %s})" % (
-                e["method"], e["param"],
-                e.get("targetSpecies", e.get("target_species", "")),
-            )
-            for e in evolutions
-        )
+        evo_parts = []
+        for e in evolutions:
+            method = e.get("method", "EVO_LEVEL")
+            param = str(e.get("param", "1"))
+            if method in ("EVO_LEVEL", "EVO_LEVEL_MALE", "EVO_LEVEL_FEMALE",
+                          "EVO_FRIENDSHIP", "EVO_FRIENDSHIP_DAY", "EVO_FRIENDSHIP_NIGHT"):
+                try:
+                    param = str(int(param))
+                except ValueError:
+                    param = "1"
+            evo_parts.append("{%s, %s, %s}" % (method, param, e.get("targetSpecies", "")))
+        evo_str = "EVOLUTION(%s)" % ", ".join(evo_parts)
     else:
         evo_str = "EVOLUTION({EVO_NONE})"
 
-    s_flags: List[str] = list(gv("flags", []) or [])
-    flags_str = "\n".join("    .%s = TRUE," % f for f in s_flags) if s_flags else ""
+    flags: List[str] = [f for f in (_get(s, "flags", []) or [])
+                        if re.fullmatch(r"[a-z][a-zA-Z0-9]*", str(f))]
+    flags_str = "".join("        .%s = TRUE,\n" % f for f in flags)
 
-    gender_ratio = int(gv("genderRatio", 127))
-    if gender_ratio >= 255:
-        gender_str = "MON_GENDERLESS"
-    else:
-        gender_str = "PERCENT_FEMALE(%d)" % round(gender_ratio * 100 / 254)
+    pascal = to_pascal_case(constant_name.replace("SPECIES_", ""))
+    learnset_symbol = "s%sLevelUpLearnset" % pascal
 
-    national_dex = gv("nationalDexNum", None)
-    hoenn_dex = gv("hoennDexNum", None)
+    return f"""    [{constant_name}] =
+    {{
+        .baseHP        = {_get(s, 'baseHP', 50)},
+        .baseAttack    = {_get(s, 'baseAttack', 50)},
+        .baseDefense   = {_get(s, 'baseDefense', 50)},
+        .baseSpeed     = {_get(s, 'baseSpeed', 50)},
+        .baseSpAttack  = {_get(s, 'baseSpAttack', 50)},
+        .baseSpDefense = {_get(s, 'baseSpDefense', 50)},
+        .types = {types},
+        .catchRate = {_get(s, 'catchRate', 45)},
+        .expYield = {_get(s, 'expYield', 100)},
+        .evYield_HP = {_get(s, 'evYieldHP', 0)},
+        .evYield_Attack = {_get(s, 'evYieldAttack', 0)},
+        .evYield_Defense = {_get(s, 'evYieldDefense', 0)},
+        .evYield_Speed = {_get(s, 'evYieldSpeed', 0)},
+        .evYield_SpAttack = {_get(s, 'evYieldSpAttack', 0)},
+        .evYield_SpDefense = {_get(s, 'evYieldSpDefense', 0)},
+        .genderRatio = {gender_str},
+        .eggCycles = {_get(s, 'eggCycles', 20)},
+        .friendship = {_get(s, 'friendship', 70)},
+        .growthRate = {_get(s, 'growthRate', 'GROWTH_MEDIUM_FAST')},
+        .eggGroups = {egg_groups},
+        .abilities = {{ {abilities[0]}, {abilities[1]}, {abilities[2]} }},
+        .bodyColor = {_get(s, 'bodyColor', 'BODY_COLOR_RED')},
+        .speciesName = _("{_esc(_get(s, 'speciesName', ''))}"),
+        .cryId = {_get(s, 'cryId', 'CRY_MUDKIP')},
+        .natDexNum = NATIONAL_DEX_NONE,
+        .categoryName = _("{_esc(_get(s, 'categoryName', '') or 'Pokemon')}"),
+        .height = {_get(s, 'height', 10)},
+        .weight = {_get(s, 'weight', 250)},
+        .description = COMPOUND_STRING(
+{_c_text_lines(_get(s, 'description', ''))}
+        ),
+        .pokemonScale = 256,
+        .pokemonOffset = 0,
+        .trainerScale = 256,
+        .trainerOffset = 0,
+{flags_str}        .frontPic = {gfx['front_pic']},
+        .frontPicSize = MON_COORDS_SIZE({gfx['front_w']}, {gfx['front_h']}),
+        .frontPicYOffset = {gfx['front_y']},
+        .frontAnimFrames = ANIM_FRAMES(
+            ANIMCMD_FRAME(0, 2),
+        ),
+        .frontAnimId = {_get(s, 'frontAnimId', gfx['front_anim'])},
+        .backPic = {gfx['back_pic']},
+        .backPicSize = MON_COORDS_SIZE({gfx['back_w']}, {gfx['back_h']}),
+        .backPicYOffset = {gfx['back_y']},
+        .backAnimId = {_get(s, 'backAnimId', gfx['back_anim'])},
+        .palette = {gfx['palette']},
+        .shinyPalette = {gfx['shiny_palette']},
+        .iconSprite = {gfx['icon']},
+        .iconPalIndex = {gfx['icon_pal_index']},
+        FOOTPRINT({gfx['footprint']})
+        .levelUpLearnset = {learnset_symbol},
+        .teachableLearnset = sNoneTeachableLearnset,
+        .eggMoveLearnset = sNoneEggMoveLearnset,
+        .evolutions = {evo_str},
+    }},"""
 
-    dex_national = (
-        "#define NATIONAL_DEX_%s %s" % (bare, national_dex)
-        if national_dex
-        else "// (no national dex)"
-    )
-    dex_hoenn = (
-        "#define HOENN_DEX_%s %s" % (bare, hoenn_dex)
-        if hoenn_dex
-        else "// (no hoenn dex)"
-    )
 
+def level_up_learnset_array(constant_name: str,
+                            learnset: List[Dict[str, Any]]) -> str:
+    pascal = to_pascal_case(constant_name.replace("SPECIES_", ""))
+    moves = learnset or [{"level": 1, "move_constant": "MOVE_TACKLE"}]
+    rows = []
+    for m in moves:
+        mc = m.get("moveConstant", m.get("move_constant", "MOVE_TACKLE"))
+        rows.append("    LEVEL_UP_MOVE(%d, %s)," % (int(m["level"]), mc))
+    return ("static const struct LevelUpMove s%sLevelUpLearnset[] = {\n"
+            "%s\n    LEVEL_UP_END\n};" % (pascal, "\n".join(rows)))
+
+
+def generate_species_code(s: Dict[str, Any],
+                          learnset: Optional[List[Dict[str, Any]]] = None,
+                          evolutions: Optional[List[Dict[str, Any]]] = None) -> str:
+    learnset = learnset or []
+    evolutions = evolutions or []
+    constant_name = s["constantName"]
+    entry = species_info_entry(s, learnset, evolutions)
+    learnset_code = level_up_learnset_array(constant_name, learnset)
+    gfx = resolve_gfx(s)
     return f"""// ============================================================
-// {constant_name} ({s.get("speciesName", "")})
-// Generated by PokeForge — paste into your pokeemerald-expansion project
+// {constant_name} ({_get(s, 'speciesName', '')})
+// Generated by PokeForge for pokeemerald-expansion (current master)
 // ============================================================
 
-// ---- 1. include/constants/species.h (append after last species) ----
-#define {constant_name} {s.get("speciesId", 0)}
+// ---- 1. include/constants/species.h ----
+// Add inside the enum, between SPECIES_CUSTOM_START and SPECIES_CUSTOM_END:
+{constant_name},
 
-// ---- 2. include/constants/pokedex.h (if using Pokédex) ----
-{dex_national}
-{dex_hoenn}
+// ---- 2. src/data/pokemon/species_info/custom_pokeforge.h ----
+// (registered via #include inside gSpeciesInfo[])
+{entry}
 
-// ---- 3. src/data/pokemon/species_info.h (gSpeciesInfo[] entry) ----
-[{constant_name}] =
-{{
-    .baseHP = {gv("baseHP", 50)},
-    .baseAttack = {gv("baseAttack", 50)},
-    .baseDefense = {gv("baseDefense", 50)},
-    .baseSpeed = {gv("baseSpeed", 50)},
-    .baseSpAttack = {gv("baseSpAttack", 50)},
-    .baseSpDefense = {gv("baseSpDefense", 50)},
-    .types = MON_TYPES({types[0]}, {types[1]}),
-    .catchRate = {gv("catchRate", 45)},
-    .expYield = {gv("expYield", 100)},
-    .evYield_HP = {gv("evYieldHP", 0)},
-    .evYield_Attack = {gv("evYieldAttack", 0)},
-    .evYield_Defense = {gv("evYieldDefense", 0)},
-    .evYield_Speed = {gv("evYieldSpeed", 0)},
-    .evYield_SpAttack = {gv("evYieldSpAttack", 0)},
-    .evYield_SpDefense = {gv("evYieldSpDefense", 0)},
-    .genderRatio = {gender_str},
-    .eggCycles = {gv("eggCycles", 20)},
-    .friendship = {gv("friendship", 70)},
-    .growthRate = {gv("growthRate", "GROWTH_MEDIUM_FAST")},
-    .eggGroups = MON_EGG_GROUPS({egg_groups[0]}, {egg_groups[1]}),
-    .abilities = {{{abilities[0]}, {abilities[1]}, {abilities[2]}}},
-    .bodyColor = {gv("bodyColor", "BODY_COLOR_RED")},
-    .noFlip = {"TRUE" if gv("noFlip", False) else "FALSE"},
+// ---- 3. src/data/pokemon/level_up_learnsets/custom_pokeforge.h ----
+{learnset_code}
 
-    // Graphics
-    .frontPic = {gv("frontPicSymbol", None) or symbol},
-    .frontPicSize = MON_COORDS_SIZE({gv("frontPicWidth", 64)}, {gv("frontPicHeight", 64)}),
-    .frontPicYOffset = 0,
-    .frontAnimFrames = ANIM_FRAMES(ANIMCMD_FRAME(0, 1)),
-    .frontAnimId = {gv("frontAnimId", "ANIM_V_JOLT")},
-    .frontAnimDelay = 10,
-    .enemyMonElevation = 0,
-    .backPic = {gv("backPicSymbol", None) or back_symbol},
-    .backPicSize = MON_COORDS_SIZE({gv("backPicWidth", 64)}, {gv("backPicHeight", 64)}),
-    .backPicYOffset = 0,
-    .backAnimId = {gv("backAnimId", "BACK_ANIM_CONCAVE_ARC_SMALL")},
-    .palette = {gv("paletteSymbol", None) or palette_symbol},
-    .shinyPalette = {gv("shinyPaletteSymbol", None) or shiny_symbol},
-    .iconSprite = {gv("iconSymbol", None) or icon_symbol},
-    .iconPalIndex = 1,
-    {footprint_macro},
+// ---- 4. Teachable / egg moves ----
+// .teachableLearnset and .eggMoveLearnset reuse sNone* placeholders.
+// To make the species TM-compatible, add an entry for it to
+// src/data/pokemon/all_learnables.json (learnset_helpers regenerates
+// teachable_learnsets.h at build time).
 
-    // Species metadata
-    .speciesName = _("{s.get('speciesName', '')}"),
-    .cryId = {gv("cryId", "CRY_BULBASAUR")},
-    .categoryName = _("{gv('categoryName', None) or 'Pokémon'}"),
-    .height = {gv("height", 10)},
-    .weight = {gv("weight", 250)},
-    .description = COMPOUND_STRING(
-{desc_lines}
-    ),
-    .pokemonScale = 256,
-    .pokemonOffset = 0,
-    .trainerScale = 256,
-    .trainerOffset = 0,
-{flags_str + chr(10) if flags_str else ""}
-    // Learnsets
-    .levelUpLearnset = {learnset_symbol},
-    .teachableLearnset = {teachable_symbol},
-    .evolutions = {evo_str},
-}},
-
-// ---- 4. src/data/graphics/pokemon.h (register graphics) ----
-const u32 {gv("frontPicSymbol", None) or symbol}[] = INCGFX_U32("graphics/pokemon/{folder}/anim_front.png", ".4bpp.lz");
-const u32 {gv("backPicSymbol", None) or back_symbol}[] = INCGFX_U32("graphics/pokemon/{folder}/back.png", ".4bpp.lz");
-const u16 {gv("paletteSymbol", None) or palette_symbol}[] = INCGFX_U16("graphics/pokemon/{folder}/normal.pal", ".gbapal");
-const u16 {gv("shinyPaletteSymbol", None) or shiny_symbol}[] = INCGFX_U16("graphics/pokemon/{folder}/shiny.pal", ".gbapal");
-const u8 {gv("iconSymbol", None) or icon_symbol}[] = INCGFX_U8("graphics/pokemon/{folder}/icon.png", ".4bpp");
-const u8 gMonFootprint_{pascal}[] = INCGFX_U8("graphics/pokemon/{folder}/footprint.png", ".1bpp");
-
-// ---- 5. src/data/pokemon/level_up_learnsets/gen_9.h ----
-static const struct LevelUpMove {learnset_symbol}[] = {{
-{learnset_str}
-    LEVEL_UP_MOVE(0, MOVE_UNAVAILABLE),
-}};
-
-// ---- 6. src/data/pokemon/teachable_learnsets.h ----
-static const u16 {teachable_symbol}[] = {{
-    MOVE_TACKLE, // TODO: add TM/HM/tutor moves
-    MOVE_UNAVAILABLE,
-}};
-
-// ---- 7. src/data/pokemon/pokedex_orders.h ----
-// (insert {"NATIONAL_DEX_" + bare if national_dex else "// —"} in alphabetical/weight/height arrays)
-
-// ---- 8. graphics/pokemon/{folder}/ (asset folder) ----
-// Required files: anim_front.png, back.png, normal.pal, shiny.pal, icon.png, footprint.png
+// ---- 5. Graphics ----
+// Reuses {gfx['front_pic'].replace('gMonFrontPic_', '')}'s sprites
+// ({gfx['front_pic']}, {gfx['palette']}, ...). Drop-in upgrade: place real
+// art in graphics/pokemon/{constant_to_folder(constant_name)}/ and register
+// new symbols in src/data/graphics/pokemon.h.
 """
 
 
 # ---------------------------------------------------------------------------
-# Move code generator
+# Move — real MoveInfo entry (src/data/moves_info.h)
 # ---------------------------------------------------------------------------
+
+
+def _move_anim(m: Dict[str, Any]) -> str:
+    anim = _get(m, "battleScript")
+    if anim and anim.startswith("gBattleAnimMove_"):
+        return anim
+    if _get(m, "category") == "DAMAGE_CATEGORY_SPECIAL":
+        return "gBattleAnimMove_Swift"
+    if _get(m, "category") == "DAMAGE_CATEGORY_STATUS":
+        return "gBattleAnimMove_Growl"
+    return "gBattleAnimMove_Pound"
+
+
+def move_info_entry(m: Dict[str, Any]) -> str:
+    raw_flags: List[str] = list(m.get("flags") or [])
+    # legacy MOVE_FLAG_* names -> real MoveInfo bitfields
+    legacy = {
+        "MOVE_FLAG_MAKES_CONTACT": "makesContact",
+        "MOVE_FLAG_PROTECT_AFFECTED": None,
+        "MOVE_FLAG_MAGIC_COAT_AFFECTED": "magicCoatAffected",
+        "MOVE_FLAG_SNATCH_AFFECTED": "snatchAffected",
+    }
+    mapped: List[str] = []
+    for f in raw_flags:
+        if f in legacy:
+            if legacy[f]:
+                mapped.append(legacy[f])
+        else:
+            mapped.append(f)
+    flags = sorted({f for f in mapped if re.fullmatch(r"[a-z][a-zA-Z0-9]*", str(f))})
+    flags_str = "".join("        .%s = TRUE,\n" % f for f in flags)
+    addl = m.get("additionalEffects") or m.get("additional_effects")
+    addl_str = ""
+    if isinstance(addl, dict) and addl.get("moveEffect"):
+        fields = "".join("            .%s = %s,\n" % (k, v)
+                          for k, v in addl.items())
+        addl_str = ("        .additionalEffects = ADDITIONAL_EFFECTS({\n"
+                    + fields + "        }),\n")
+    desc = _c_text_lines(m.get("description") or "", 30)
+    return f"""    [{m['constantName']}] =
+    {{
+        .name = COMPOUND_STRING("{_esc(m.get('name', ''))}"),
+        .description = COMPOUND_STRING(
+{desc}
+        ),
+        .effect = {_get(m, 'effect', 'EFFECT_HIT')},
+        .power = {_get(m, 'power', 40)},
+        .type = {_get(m, 'type', 'TYPE_NORMAL')},
+        .accuracy = {_get(m, 'accuracy', 100)},
+        .pp = {_get(m, 'pp', 35)},
+        .target = {_get(m, 'target', 'TARGET_SELECTED')},
+        .priority = {_get(m, 'priority', 0)},
+        .category = {_get(m, 'category', 'DAMAGE_CATEGORY_PHYSICAL')},
+{flags_str}{addl_str}        .battleAnimScript = {_move_anim(m)},
+    }},"""
 
 
 def generate_move_code(m: Dict[str, Any]) -> str:
-    m_flags: List[str] = list(m.get("flags") or [])
-    flags = " | ".join(m_flags) if m_flags else "MOVE_FLAG_MAKES_CONTACT"
-    desc = _esc(m.get("description"))
-    battle_script = m.get("battleScript") or (
-        "BattleScript_" + m["constantName"].replace("MOVE_", "") + "::"
-    )
-    pascal = to_pascal_case(m["constantName"].replace("MOVE_", ""))
+    entry = move_info_entry(m)
     return f"""// ============================================================
 // {m["constantName"]} ({m.get("name", "")})
-// Generated by PokeForge
+// Generated by PokeForge for pokeemerald-expansion (current master)
 // ============================================================
 
 // ---- 1. include/constants/moves.h ----
-#define {m["constantName"]} {m.get("moveId", 0)}
+// Add inside the enum, just before MOVES_COUNT_DYNAMAX:
+{m["constantName"]},
 
-// ---- 2. src/data/battle_moves.h (gBattleMoves[] entry) ----
-[{m["constantName"]}] =
-{{
-    .name = COMPOUND_STRING("{m.get('name', '')}"),
-    .description = COMPOUND_STRING(
-        "{desc}"
-    ),
-    .effect = {m.get("effect", "EFFECT_HIT")},
-    .power = {m.get("power", 40)},
-    .type = {m.get("type", "TYPE_NORMAL")},
-    .accuracy = {m.get("accuracy", 100)},
-    .pp = {m.get("pp", 35)},
-    .priority = {m.get("priority", 0)},
-    .category = {m.get("category", "CATEGORY_PHYSICAL")},
-    .target = {m.get("target", "MOVE_TARGET_SELECTED")},
-    .critStage = {m.get("critStage", 0)},
-    .flags = {flags},
-}},
+// ---- 2. src/data/moves_info.h ----
+{entry}
 
-// ---- 3. data/battle_scripts_1.s (battle script) ----
-{battle_script}
-    attackcanceler
-    accuracycheck BattleScript_MoveMissed, {m.get("type", "TYPE_NORMAL")}
-    attackstring
-    ppreduce
-    critcalc
-    damagecalc
-    typecalc
-    adjustdamage
-    attackanimation
-    waitmessage B_WAIT_TIME_LONG
-    tryfaintmon
-    movesequence
-    end2
-BattleScript_MoveMissed::
-    attackstring
-    ppreduce
-    pause B_WAIT_TIME_LONG
-    end2
-
-// ---- 4. include/battle_scripts.h (declare the label) ----
-extern const u8 BattleScript_{pascal}[];
+// ---- 3. Notes ----
+// effect uses an existing battle move effect; for a brand-new effect add
+// it to include/constants/battle_move_effects.h and implement it in
+// src/battle scripts. battleAnimScript reuses an existing animation.
 """
 
 
 # ---------------------------------------------------------------------------
-# Type code generator
+# Type — real TypeInfo entry (src/data/types_info.h)
 # ---------------------------------------------------------------------------
 
 
-def generate_type_code(t: Dict[str, Any], all_types: List[str]) -> str:
-    bare = t["constantName"].replace("TYPE_", "")
+def type_info_entry(t: Dict[str, Any]) -> str:
+    return f"""    [{t['constantName']}] =
+    {{
+        .name = _("{_esc(t.get('name', ''))}"),
+        .generic = _("a {_esc((t.get('name') or '').upper())} move"),
+        .palette = 14, // reuses the Psychic type icon palette
+        .zMove = MOVE_BREAKNECK_BLITZ,
+        .maxMove = MOVE_MAX_STRIKE,
+        .teraTypeRGBValue = RGB(18, 14, 31),
+        .damageCategory = DAMAGE_CATEGORY_SPECIAL,
+        .paletteTMHM = gItemIconPalette_PsychicTMHM,
+        .useSecondTypeIconPalette = TRUE,
+        .isSpecialCaseType = FALSE,
+        .isHiddenPowerType = FALSE,
+    }},"""
+
+
+def generate_type_code(t: Dict[str, Any], all_types: Optional[List[str]] = None) -> str:
     offensive = t.get("offensiveMatrix") or {}
     defensive = t.get("defensiveMatrix") or {}
-    offensive_rows = "\n".join(
-        "    [TYPE_%s][%s] = %s," % (bare, deft, offensive.get(deft, 1))
-        for deft in all_types
-    )
-    defensive_rows = "\n".join(
-        "    [%s][TYPE_%s] = %s," % (atkt, bare, defensive.get(atkt, 1))
-        for atkt in all_types
-    )
+    off_rows = "\n".join("//   vs %s: x%s" % (k, v) for k, v in sorted(offensive.items()))
+    def_rows = "\n".join("//   from %s: x%s" % (k, v) for k, v in sorted(defensive.items()))
     return f"""// ============================================================
 // {t["constantName"]} ({t.get("name", "")})
-// Generated by PokeForge
+// Generated by PokeForge for pokeemerald-expansion (current master)
 // ============================================================
 
-// ---- 1. include/constants/types.h ----
-#define {t["constantName"]} {t.get("typeId", 0)}
-#define NUMBER_OF_TYPES ({t.get("typeId", 0)} + 1)
+// ---- 1. include/constants/pokemon.h ----
+// Add inside "enum __attribute__((packed)) Type", before NUMBER_OF_MON_TYPES:
+{t["constantName"]},
 
-// ---- 2. src/data/type_effectiveness.h (extend chart) ----
-// Offensive row (what {t.get('name', '')} deals to other types):
-{offensive_rows}
+// ---- 2. src/data/types_info.h ----
+{type_info_entry(t)}
 
-// Defensive column (what {t.get('name', '')} takes from other types):
-{defensive_rows}
+// ---- 3. src/data/types_info.h — gTypeEffectivenessTable ----
+// The apply engine rewrites the whole effectiveness matrix, extending every
+// existing row with a new column and appending the offensive row:
+{off_rows or '//   (neutral vs everything by default)'}
+// Defensive column:
+{def_rows or '//   (takes neutral damage by default)'}
 
-// ---- 3. (Optional) Update display name in src/data/types.c ----
-// gTypeNames[TYPE_{bare}] = COMPOUND_STRING("{t.get('name', '')}");
-
-// ---- 4. (Optional) Add type icon + battle animation ----
-// See data/battle_anim_scripts.s and graphics/types/
+// ---- 4. Notes ----
+// The type icon reuses palette 14 (Psychic). A dedicated palette can be
+// added to the shared type icon sheet later.
 """
 
 
 # ---------------------------------------------------------------------------
-# Ability code generator
+# Ability — real AbilityInfo entry (src/data/abilities.h)
 # ---------------------------------------------------------------------------
+
+
+def ability_entry(a: Dict[str, Any]) -> str:
+    return f"""    [{a['constantName']}] =
+    {{
+        .name = _("{_esc(a.get('name', ''))}"),
+        .description = COMPOUND_STRING(
+{_c_text_lines(a.get('description') or '', 34)}
+        ),
+        .aiRating = 5,
+    }},"""
 
 
 def generate_ability_code(a: Dict[str, Any]) -> str:
-    desc = _esc(a.get("description"))
-    effect_flags: List[str] = list(a.get("effectFlags") or [])
-    script = a.get("battleScript") or (
-        "// TODO: implement %s behavior in battle_main.c or battle_abilities.c"
-        % a.get("name", "")
-    )
-    flags_section = (
-        "\n".join("// " + f for f in effect_flags) if effect_flags else "// (no flags)"
-    )
     return f"""// ============================================================
 // {a["constantName"]} ({a.get("name", "")})
-// Generated by PokeForge
+// Generated by PokeForge for pokeemerald-expansion (current master)
 // ============================================================
 
 // ---- 1. include/constants/abilities.h ----
-#define {a["constantName"]} {a.get("abilityId", 0)}
-#define ABILITIES_COUNT ({a.get("abilityId", 0)} + 1)
+// Add inside the enum, just before ABILITIES_COUNT_GEN9:
+{a["constantName"]},
 
-// ---- 2. src/data/text/abilities.h (name + description) ----
-[{a["constantName"]}] =
-{{
-    .name = COMPOUND_STRING("{a.get('name', '')}"),
-    .description = COMPOUND_STRING(
-        "{desc}"
-    ),
-}},
+// ---- 2. src/data/abilities.h ----
+{ability_entry(a)}
 
-// ---- 3. Battle logic (add to src/data/battle_scripts/ and battle_*.c) ----
-{script}
-
-// ---- 4. Effect flags ----
-{flags_section}
-
-// ---- 5. include/constants/ability_constants.h (if needed) ----
-// extern const u16 {a['constantName'].replace('ABILITY_', '')}_AbilityFlag;
+// ---- 3. Battle logic ----
+// The data entry alone compiles, but the ability does nothing in battle
+// until behaviour is implemented (battle scr / ability hooks in
+// src/battle_*). See the plan warnings for the manual steps.
 """
 
 
 # ---------------------------------------------------------------------------
-# Item code generator
+# Item — real ItemInfo entry (src/data/items.h)
 # ---------------------------------------------------------------------------
+
+
+def item_entry(i: Dict[str, Any]) -> str:
+    hold = _get(i, "holdEffect", "HOLD_EFFECT_NONE")
+    if not str(hold).startswith("HOLD_EFFECT_"):
+        hold = "HOLD_EFFECT_NONE"
+    return f"""    [{i['constantName']}] =
+    {{
+        .name = ITEM_NAME("{_esc(i.get('name', ''))}"),
+        .price = {_get(i, 'price', 0)},
+        .description = COMPOUND_STRING(
+{_c_text_lines(i.get('description') or '', 30)}
+        ),
+        .pocket = {_get(i, 'pocket', 'POCKET_ITEMS')},
+        .sortType = ITEM_TYPE_UNCATEGORIZED,
+        .type = ITEM_USE_BAG_MENU,
+        .fieldUseFunc = ItemUseOutOfBattle_CannotUse,
+        .holdEffect = {hold},
+        .flingPower = {_get(i, 'flingPower', 0)},
+        .iconPic = gItemIcon_QuestionMark,
+        .iconPalette = gItemIconPalette_QuestionMark,
+    }},"""
 
 
 def generate_item_code(i: Dict[str, Any]) -> str:
-    desc = _esc(i.get("description"))
-    is_tm = bool(i.get("isTM"))
     return f"""// ============================================================
 // {i["constantName"]} ({i.get("name", "")})
-// Generated by PokeForge
+// Generated by PokeForge for pokeemerald-expansion (current master)
 // ============================================================
 
 // ---- 1. include/constants/items.h ----
-#define {i["constantName"]} {i.get("itemId", 0)}
-#define ITEMS_COUNT ({i.get("itemId", 0)} + 1)
+// Add inside the enum, just before ITEMS_COUNT:
+{i["constantName"]},
 
-// ---- 2. src/data/items.h (gItems[] entry) ----
-[{i["constantName"]}] =
-{{
-    .name = COMPOUND_STRING("{i.get('name', '')}"),
-    .itemId = {i.get("itemId", 0)},
-    .price = {i.get("price", 0)},
-    .pocket = {i.get("pocket", "POCKET_ITEMS")},
-    .type = {i.get("effect", "ITEM_EFFECT_NONE")},
-    .fieldUseFunc = ItemFieldUse_{i.get("effect", "ITEM_EFFECT_NONE")},
-    .battleUsage = {"ITEM_BATTLE_USAGE_TM" if is_tm else "0"},
-    .battleUseFunc = ItemBattleUse_{i.get("effect", "ITEM_EFFECT_NONE")},
-    .secondaryId = 0,
-    .holdEffect = {i.get("holdEffect", "HOLD_EFFECT_NONE")},
-    .flingPower = {i.get("flingPower", 0)},
-    .importance = {i.get("importance", 0)},
-    .description = COMPOUND_STRING(
-        "{desc}"
-    ),
-}},
+// ---- 2. src/data/items.h ----
+{item_entry(i)}
 
-// ---- 3. TM/HM linkage (if TM) ----
-{"// TM learns move: " + str(i.get("tmMoveConstant")) if is_tm else "// (not a TM)"}
-
-// ---- 4. graphics/items/{i["constantName"].lower().replace("item_", "")}.png ----
-// (place icon here, register via src/data/graphics/items.h with INCGFX_U8)
+// ---- 3. Icon ----
+// Reuses the question-mark icon (gItemIcon_QuestionMark). A custom icon
+// goes to graphics/items/ + src/data/graphics/items.h.
 """
 
 
 # ---------------------------------------------------------------------------
-# Status condition code generator
+# Status condition (data-only placeholder define)
 # ---------------------------------------------------------------------------
 
 
 def generate_status_code(s: Dict[str, Any]) -> str:
     desc = _esc(s.get("description"))
-    script = s.get("battleScript") or (
-        "BattleScript_%sApply::\n    // TODO: implement %s tick-down / effect\n    end2"
-        % (s["constantName"], s.get("name", ""))
-    )
     return f"""// ============================================================
 // {s["constantName"]} ({s.get("name", "")})
-// Generated by PokeForge
+// Generated by PokeForge for pokeemerald-expansion (current master)
 // ============================================================
 
 // ---- 1. include/constants/battle.h ----
+// Registered as a placeholder define (volatile statuses live in
+// STATUS1/STATUS2 bitfields and require manual battle code):
 #define {s["constantName"]} {s.get("statusId", 0)}
 
-// ---- 2. (if non-volatile) extend STATUS1/STATUS2 bitmasks ----
-{"// volatile status: add to STATUS2_*" if s.get("isVolatile", True) else "// non-volatile status: add to STATUS1_*"}
-
-// ---- 3. Battle scripts (data/battle_scripts_1.s) ----
-{script}
-
-// ---- 4. Battle logic ----
-// Update src/battle_util.c, src/battle_script_commands.c to handle {s.get('name', '')}.
-// Add icon/animation in data/battle_anim_scripts.s.
-
-// ---- 5. Description text ----
-const u8 {s["constantName"]}_Description[] = _("{desc}");
+// ---- 2. Battle logic (manual) ----
+// {desc}
+// Implement the effect in src/battle_util.c / battle_script_commands.c and
+// add any battle scripts to data/battle_scripts_1.s.
 """
+
+
+# ---------------------------------------------------------------------------
+# Trainer — src/data/trainers.party (Showdown-like syntax)
+# ---------------------------------------------------------------------------
+
+# class display name -> (pic, encounter music)
+TRAINER_CLASS_META: Dict[str, Dict[str, str]] = {
+    "TRAINER_CLASS_YOUNGSTER": {"pic": "Youngster", "music": "Male"},
+    "TRAINER_CLASS_LASS": {"pic": "Lass", "music": "Female"},
+    "TRAINER_CLASS_CAMPER": {"pic": "Camper", "music": "Male"},
+    "TRAINER_CLASS_PICNICKER": {"pic": "Picnicker", "music": "Female"},
+    "TRAINER_CLASS_BUG_CATCHER": {"pic": "Bug Catcher", "music": "Male"},
+    "TRAINER_CLASS_SCHOOL_KID": {"pic": "School Kid M", "music": "Male"},
+    "TRAINER_CLASS_HIKER": {"pic": "Hiker", "music": "Hiker"},
+    "TRAINER_CLASS_SAILOR": {"pic": "Sailor", "music": "Male"},
+    "TRAINER_CLASS_FISHERMAN": {"pic": "Fisherman", "music": "Male"},
+    "TRAINER_CLASS_SWIMMER_M": {"pic": "Swimmer M", "music": "Male"},
+    "TRAINER_CLASS_SWIMMER_F": {"pic": "Swimmer F", "music": "Female"},
+    "TRAINER_CLASS_LEADER": {"pic": "Leader Roxanne", "music": "Female"},
+    "TRAINER_CLASS_ELITE_FOUR": {"pic": "Elite Four Sidney", "music": "Elite Four"},
+    "TRAINER_CLASS_CHAMPION": {"pic": "Champion Steven", "music": "Champion"},
+    "TRAINER_CLASS_PSYCHIC": {"pic": "Psychic M", "music": "Intense"},
+    "TRAINER_CLASS_HEX_MANIAC": {"pic": "Hex Maniac", "music": "Girl"},
+    "TRAINER_CLASS_NINJA_BOY": {"pic": "Ninja Boy", "music": "Intense"},
+    "TRAINER_CLASS_BATTLE_GIRL": {"pic": "Battle Girl", "music": "Girl"},
+    "TRAINER_CLASS_RICH_BOY": {"pic": "Rich Boy", "music": "Cool"},
+    "TRAINER_CLASS_LADY": {"pic": "Lady", "music": "Girl"},
+    "TRAINER_CLASS_BEAUTY": {"pic": "Beauty", "music": "Beauty"},
+    "TRAINER_CLASS_AROMA_LADY": {"pic": "Aroma Lady", "music": "Girl"},
+    "TRAINER_CLASS_GUITARIST": {"pic": "Guitarist", "music": "Intense"},
+    "TRAINER_CLASS_BIRD_KEEPER": {"pic": "Bird Keeper", "music": "Cool"},
+    "TRAINER_CLASS_TEAM_AQUA_LEADER": {"pic": "Aqua Leader Archie", "music": "Aqua"},
+    "TRAINER_CLASS_TEAM_MAGMA_LEADER": {"pic": "Magma Leader Maxie", "music": "Magma"},
+    "TRAINER_CLASS_AQUA_GRUNT": {"pic": "Aqua Grunt M", "music": "Aqua"},
+    "TRAINER_CLASS_MAGMA_GRUNT": {"pic": "Magma Grunt M", "music": "Magma"},
+    "TRAINER_CLASS_RIVAL": {"pic": " Brendan", "music": "Male"},
+}
+
+# AI flag constant -> human spelling accepted by trainerproc
+AI_FLAG_DISPLAY = {
+    "AI_FLAG_CHECK_BAD_MOVE": "Check Bad Move",
+    "AI_FLAG_CHECK_VIABILITY": "Check Viability",
+    "AI_FLAG_TRY_TO_FAINT": "Try To Faint",
+    "AI_FLAG_SET_UP_FIRST_TURN": "Setup First Turn",
+    "AI_FLAG_RISKY": "Risky",
+    "AI_FLAG_PREFER_BATON_PASS": "Prefer Baton Pass",
+    "AI_FLAG_DOUBLE_BATTLE": "Double Battle",
+    "AI_FLAG_HP_AWARE": "HP AWARE",
+    "AI_FLAG_NEGATE_UNAWARE": "Negate Unaware",
+    "AI_FLAG_WILL_SUICIDE": "Will Suicide",
+    "AI_FLAG_HIT_COUNTER": "Hit Counter",
+    "AI_FLAG_OBSERVE_ABILITY": "Observe Ability",
+    "AI_FLAG_POWERFUL_STATUS": "Powerful Status",
+    "AI_FLAG_SMART_SWITCHING": "Smart Switching",
+    "AI_FLAG_OMNISCIENT": "Omniscient",
+    "AI_FLAG_BASIC_TRAINER": "Basic Trainer",
+}
+
+
+def trainer_party_label(trainer_row: Dict[str, Any]) -> str:
+    """C identifier label for the === TRAINER_XXX === header. All PokeForge
+    trainers carry a POKEFORGE_ prefix so they can never collide with
+    existing Emerald or FRLG trainer ids."""
+    cls = (trainer_row.get("trainer_class") or "TRAINER_CLASS_YOUNGSTER")
+    cls = cls.replace("TRAINER_CLASS_", "")
+    name = (trainer_row.get("trainer_name") or "Trainer")
+    raw = "%s_%s" % (cls, name)
+    label = re.sub(r"[^A-Za-z0-9]+", "_", raw).upper().strip("_")
+    return "TRAINER_POKEFORGE_%s" % label
+
+
+def trainer_party_block(trainer_row: Dict[str, Any]) -> str:
+    """Render a full === TRAINER_XXX === block for src/data/trainers.party."""
+    cls = (trainer_row.get("trainer_class") or "TRAINER_CLASS_YOUNGSTER")
+    meta = TRAINER_CLASS_META.get(cls) or {"pic": "Youngster", "music": "Male"}
+    name = (trainer_row.get("trainer_name") or "Trainer").upper()
+    party = trainer_row.get("party") or []
+
+    ai_flags = trainer_row.get("ai_flags") or ["AI_FLAG_CHECK_BAD_MOVE"]
+    ai_names = [AI_FLAG_DISPLAY.get(f, f.replace("AI_FLAG_", "").replace("_", " "))
+                for f in ai_flags]
+
+    items = trainer_row.get("items") or []
+    gender = "Female" if any((p.get("gender") or "").upper() == "F" for p in party) else "Male"
+
+    lines = [
+        "=== %s ===" % trainer_party_label(trainer_row),
+        "Name: %s" % name,
+        "Class: %s" % cls.replace("TRAINER_CLASS_", "").replace("_", " ").title(),
+        "Pic: %s" % meta["pic"],
+        "Gender: %s" % gender,
+        "Music: %s" % meta["music"],
+    ]
+    if items:
+        lines.append("Items: %s" % " / ".join(
+            i.replace("ITEM_", "").replace("_", " ").title() if i.startswith("ITEM_") else i
+            for i in items))
+    lines.append("Double Battle: %s" % ("Yes" if trainer_row.get("double_battle") else "No"))
+    lines.append("AI: %s" % " / ".join(ai_names))
+    lines.append("")
+
+    for p in party:
+        head = p.get("species_constant", "SPECIES_NONE")
+        if p.get("held_item_constant"):
+            head += " @ %s" % p["held_item_constant"]
+        lines.append(head)
+        lines.append("Level: %d" % int(p.get("level", 50)))
+        iv = int(p.get("iv", 0))
+        lines.append("IVs: %d HP / %d Atk / %d Def / %d SpA / %d SpD / %d Spe"
+                     % (iv, iv, iv, iv, iv, iv))
+        if p.get("ability_constant"):
+            lines.append("Ability: %s" % p["ability_constant"])
+        if p.get("nature_constant"):
+            lines.append("Nature: %s" % p["nature_constant"])
+        if p.get("is_shiny"):
+            lines.append("Shiny: Yes")
+        for mv in (p.get("moves") or [])[:4]:
+            lines.append("- %s" % mv)
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def generate_trainer_code(t: Dict[str, Any]) -> str:
+    return f"""// ============================================================
+// Trainer: {t.get("trainer_name", "")} ({t.get("trainer_class", "")})
+// Generated by PokeForge for pokeemerald-expansion (current master)
+// ============================================================
+// Paste into src/data/trainers.party (or let Apply do it for you).
+
+{trainer_party_block(t)}"""
+
+
+def _party_member_str(p: Dict[str, Any], i: int, total: int) -> str:
+    moves = (p.get("moves") or [])[:4]
+    if not moves:
+        moves = ["MOVE_NONE", "MOVE_NONE", "MOVE_NONE", "MOVE_NONE"]
+    return "\n".join("          %s" % m for m in moves)
+
+
+# ---------------------------------------------------------------------------
+# Wild encounters (mirrors src/data/wild_encounters.json, current layout)
+# ---------------------------------------------------------------------------
+
+
+def generate_encounters_code(encounters: List[Dict[str, Any]]) -> str:
+    if not encounters:
+        return "// No wild encounters defined yet."
+    def _f(e, snake, camel, default=""):
+        return e.get(snake, e.get(camel, default))
+    by_map: Dict[str, List[Dict[str, Any]]] = {}
+    for e in encounters:
+        by_map.setdefault(_f(e, "map_label", "mapLabel"), []).append(e)
+    out: List[str] = ["// Wild encounters preview (real wild_encounters.json layout)"]
+    for map_label, encs in by_map.items():
+        base = WILD_MAP_BASE_LABELS.get(map_label, "g" + map_label.replace("MAP_", ""))
+        out.append('// %s ("%s"): %d slot(s)' % (map_label, base, len(encs)))
+        for e in encs:
+            out.append("//   %-12s lv %s-%s  %s" % (
+                _f(e, "method", "method"),
+                _f(e, "min_level", "minLevel"), _f(e, "max_level", "maxLevel"),
+                _f(e, "species_constant", "speciesConstant")))
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------------------
@@ -627,8 +852,8 @@ def validate_move(m: Dict[str, Any], known_types: List[str]) -> List[ValidationI
     issues.extend(validate_constant_name(m.get("constantName", ""), "MOVE_"))
     if m.get("moveId", 0) < 0 or m.get("moveId", 0) > 65535:
         issues.append(ValidationIssue("error", "Move ID must be 0-65535"))
-    if m.get("power", 0) < 0 or m.get("power", 0) > 255:
-        issues.append(ValidationIssue("error", "Power must be 0-255"))
+    if m.get("power", 0) < 0 or m.get("power", 0) > 511:
+        issues.append(ValidationIssue("error", "Power must be 0-511"))
     if m.get("accuracy", 0) < 0 or m.get("accuracy", 0) > 100:
         issues.append(ValidationIssue("error", "Accuracy must be 0-100"))
     if m.get("pp", 0) < 1 or m.get("pp", 0) > 40:
@@ -652,9 +877,9 @@ def validate_move(m: Dict[str, Any], known_types: List[str]) -> List[ValidationI
         issues.append(ValidationIssue("error", "Move name is required"))
     if len(name) > 12:
         issues.append(ValidationIssue("warning", "Move name > 12 chars may overflow battle UI"))
-    if m.get("category") == "CATEGORY_STATUS" and m.get("power", 0) != 0:
+    if m.get("category") == "DAMAGE_CATEGORY_STATUS" and m.get("power", 0) != 0:
         issues.append(ValidationIssue("warning", "Status moves usually have power 0"))
-    if m.get("category") != "CATEGORY_STATUS" and m.get("power", 0) == 0:
+    if m.get("category") != "DAMAGE_CATEGORY_STATUS" and m.get("power", 0) == 0:
         issues.append(ValidationIssue("warning", "Damaging move with 0 power"))
 
     return issues
@@ -792,63 +1017,8 @@ def plan_to_markdown(p: ChangePlan) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Wild encounters code generator (mirrors src/data/wild_encounters.json)
+# Encounter / trainer validation
 # ---------------------------------------------------------------------------
-
-
-def generate_encounters_code(encounters: List[Dict[str, Any]]) -> str:
-    if len(encounters) == 0:
-        return "// No wild encounters defined yet."
-    by_map: Dict[str, List[Dict[str, Any]]] = {}
-    for e in encounters:
-        by_map.setdefault(e["mapLabel"], []).append(e)
-    lines = [
-        "// ============================================================",
-        "// Wild encounters (paste into src/data/wild_encounters.json)",
-        "// Generated by PokeForge",
-        "// ============================================================",
-        "{",
-    ]
-    first_map = True
-    for map_label, encs in by_map.items():
-        if not first_map:
-            lines.append(",")
-        first_map = False
-        lines.append('  "%s": {' % map_label)
-        lines.append('    "label": "%s",' % encs[0]["location"])
-        by_method: Dict[str, List[Dict[str, Any]]] = {}
-        for e in encs:
-            by_method.setdefault(e["method"], []).append(e)
-        first_method = True
-        for method, m_encs in by_method.items():
-            if not first_method:
-                lines.append(",")
-            first_method = False
-            lines.append('    "%s_mn": {' % method)
-            lines.append('      "encounter_rate": %s,' % m_encs[0]["encounterRate"])
-            lines.append('      "mons": [')
-            for i, e in enumerate(m_encs):
-                comma = "," if i < len(m_encs) - 1 else ""
-                held = (
-                    ',\n            "held_item": "%s"' % e["heldItemConstant"]
-                    if e.get("heldItemConstant")
-                    else ""
-                )
-                form = (
-                    ",\n            \"form\": %s" % e["formId"]
-                    if e.get("formId") is not None
-                    else ""
-                )
-                lines.append("        {")
-                lines.append('          "min_level": %s,' % e["minLevel"])
-                lines.append('          "max_level": %s,' % e["maxLevel"])
-                lines.append('          "species": "%s"%s%s' % (e["speciesConstant"], held, form))
-                lines.append("        }%s" % comma)
-            lines.append("      ]")
-            lines.append("    }")
-        lines.append("  }")
-    lines.append("}")
-    return "\n".join(lines)
 
 
 def validate_encounter(e: Dict[str, Any], known_species: List[str]) -> List[ValidationIssue]:
@@ -873,92 +1043,6 @@ def validate_encounter(e: Dict[str, Any], known_species: List[str]) -> List[Vali
     if e.get("method") not in valid_methods:
         issues.append(ValidationIssue("error", "Unknown method: %s" % e.get("method")))
     return issues
-
-
-# ---------------------------------------------------------------------------
-# Trainer code generator (mirrors src/data/trainers.json)
-# ---------------------------------------------------------------------------
-
-
-def generate_trainer_code(t: Dict[str, Any]) -> str:
-    party = t.get("party") or []
-    if party:
-        party_str = "\n".join(_party_member_str(p, i, len(party)) for i, p in enumerate(party))
-    else:
-        party_str = "          // empty party"
-
-    items = t.get("items") or []
-    if items:
-        items_str = "\n".join('      "%s"' % i for i in items)
-    else:
-        items_str = "      // no items"
-
-    ai_flags = t.get("aiFlags") or []
-    if ai_flags:
-        ai_flags_str = "\n".join('      "%s"' % f for f in ai_flags)
-    else:
-        ai_flags_str = '      "AI_FLAG_CHECK_BAD_MOVE"'
-
-    intro = _esc(t.get("introText"))
-    defeat = _esc(t.get("defeatText"))
-    rematch = _esc(t.get("rematchDefeatText"))
-    party_size = t.get("partySize") or len(party)
-
-    return f"""// ============================================================
-// Trainer: {t.get("trainerName", "")} ({t.get("trainerClass", "")})
-// Generated by PokeForge — paste into src/data/trainers.json
-// ============================================================
-{{
-  "trainer_class": "{t.get("trainerClass", "")}",
-  "name": "{t.get("trainerName", "")}",
-  "party_size": {party_size},
-  "party_type": "{"Double" if t.get("doubleBattle") else "Single"}",
-  "ai_flags": [
-{ai_flags_str}
-  ],
-  "items": [
-{items_str}
-  ],
-  "intro": "{intro}",
-  "defeat": "{defeat}",
-  "rematch_defeat": "{rematch}",
-  "rematch_num": {t.get("rematchNum", 0)},
-  "party": [
-{party_str}
-  ]
-}}"""
-
-
-def _party_member_str(p: Dict[str, Any], i: int, total: int) -> str:
-    moves = (p.get("moves") or [])[:4]
-    if not moves:
-        moves = ["MOVE_NONE", "MOVE_NONE", "MOVE_NONE", "MOVE_NONE"]
-    moves_str = ",\n".join('              "%s"' % m for m in moves)
-    extras = ""
-    if p.get("abilityConstant"):
-        extras += '\n            "ability": "%s",' % p["abilityConstant"]
-    if p.get("heldItemConstant"):
-        extras += '\n            "held_item": "%s",' % p["heldItemConstant"]
-    extras += '\n            "species": "%s",' % p.get("speciesConstant", "")
-    extras += '\n            "nature": "%s",' % (p.get("natureConstant") or "NATURE_HARDY")
-    if p.get("gender"):
-        extras += '\n            "gender": "%s",' % p["gender"]
-    if p.get("isShiny"):
-        extras += '\n            "is_shiny": true,'
-    if p.get("ballConstant"):
-        extras += '\n            "ball": "%s",' % p["ballConstant"]
-    if p.get("formId") is not None:
-        extras += '\n            "form": %s,' % p["formId"]
-    comma = "," if i < total - 1 else ""
-    return (
-        "          {\n"
-        '            "iv": %s,\n'
-        '            "level": %s,%s\n'
-        '            "moves": [\n'
-        "%s\n"
-        "            ]\n"
-        "          }%s" % (p.get("iv", 0), p.get("level", 50), extras, moves_str, comma)
-    )
 
 
 def validate_trainer(t: Dict[str, Any], known_species: List[str], known_moves: List[str]) -> List[ValidationIssue]:
