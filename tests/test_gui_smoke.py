@@ -48,7 +48,7 @@ def main():
     from pokeforge.ui.app import PokeForgeApp
 
     db = Database(os.environ["POKEFORGE_DB"])
-    project = seed_demo_project(db, "GUI Smoke Demo")
+    project = seed_demo_project(db, "GUI Smoke Demo", bind=False)
     db.close()
 
     app = PokeForgeApp()
@@ -67,7 +67,7 @@ def main():
     views = [
         "dashboard", "species", "moves", "types", "abilities", "items", "statuses",
         "encounters", "trainers", "evolutions", "comparer", "calculator", "safety",
-        "export", "settings",
+        "files", "export", "settings",
     ]
     for i, view in enumerate(views):
         try:

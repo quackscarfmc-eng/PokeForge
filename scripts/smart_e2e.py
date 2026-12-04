@@ -136,7 +136,7 @@ def phase_run():
     log("phase run: smart builder against the real checkout + real make...")
     t0 = time.time()
     result = smart_builder.run_smart_build(
-        db, pid, prefer_make=True, jobs=2, make_timeout=520, on_event=on_event)
+        db, pid, jobs=2, make_timeout=520, on_event=on_event)
     log("phase run: smart build finished in %.1f s" % (time.time() - t0))
 
     relinked = result["rom"].get("found") and \
@@ -216,7 +216,7 @@ def phase_run_live():
     def worker():
         try:
             outcome["result"] = smart_builder.run_smart_build(
-                db, pid, prefer_make=True, jobs=2, make_timeout=520,
+                db, pid, jobs=2, make_timeout=520,
                 on_event=on_event)
         except Exception as e:  # the bug this phase hunts
             worker_error.append("%s: %s" % (type(e).__name__, e))
@@ -320,7 +320,7 @@ def phase_cancel():
     def worker():
         try:
             outcome["result"] = smart_builder.run_smart_build(
-                db, pid, prefer_make=True, jobs=2, make_timeout=500,
+                db, pid, jobs=2, make_timeout=500,
                 on_event=on_event, cancel=cancel)
         except Exception as e:
             outcome["error"] = "%s: %s" % (type(e).__name__, e)

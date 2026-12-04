@@ -16,7 +16,7 @@ from pokeforge import codegen
 from pokeforge.constants import CANONICAL_TYPE_CHART, POKEMON_TYPES
 from pokeforge.db import Database, camel_to_row, row_to_camel
 from pokeforge.seed import seed_demo_project
-from pokeforge.services import apply_engine, build_check, exporter, projects
+from pokeforge.services import apply_engine, build_check, exporter, projects, smart_builder
 
 
 def make_species_data(**overrides):
@@ -541,7 +541,7 @@ class TestDB(unittest.TestCase):
         self.assertEqual(p2["name"], "Renamed")
 
     def test_seed_and_counts(self):
-        p = seed_demo_project(self.db, "Seed Test")
+        p = seed_demo_project(self.db, "Seed Test", bind=False)
         counts = self.db.project_counts(p["id"])
         self.assertEqual(counts["species"], 2)
         self.assertEqual(counts["moves"], 1)
@@ -553,7 +553,7 @@ class TestDB(unittest.TestCase):
         self.assertEqual(counts["trainers"], 2)
 
     def test_seed_uses_real_repo_constants(self):
-        p = seed_demo_project(self.db)
+        p = seed_demo_project(self.db, bind=False)
         pid = p["id"]
         species = {s["constant_name"]: s for s in self.db.list_entities("species", pid)}
         self.assertIn("gMonFrontPic_Staryu", species["SPECIES_STELLUXE"]["front_pic_symbol"])
@@ -566,7 +566,7 @@ class TestDB(unittest.TestCase):
         self.assertIn("MAP_ROUTE101", maps)
 
     def test_species_nested(self):
-        p = seed_demo_project(self.db)
+        p = seed_demo_project(self.db, bind=False)
         pid = p["id"]
         species = self.db.list_entities("species", pid)
         stelluxe = next(s for s in species if s["constant_name"] == "SPECIES_STELLUXE")
@@ -586,14 +586,14 @@ class TestDB(unittest.TestCase):
         self.assertEqual(s2["evolutions"], [])
 
     def test_evolution_referrers(self):
-        p = seed_demo_project(self.db)
+        p = seed_demo_project(self.db, bind=False)
         pid = p["id"]
         refs = self.db.evolution_referrers("SPECIES_STELLUXE")
         self.assertEqual(len(refs), 1)
         self.assertEqual(refs[0]["source_constant"], "SPECIES_EMBRIX")
 
     def test_backup_restore(self):
-        p = seed_demo_project(self.db)
+        p = seed_demo_project(self.db, bind=False)
         pid = p["id"]
         backup = self.db.create_backup(pid, "before wipe")
         # wipe content
@@ -944,62 +944,55 @@ class TestApplyEngine(unittest.TestCase):
         self.assertEqual(len(group["encounters"]), 3)  # nothing added
 
 
-class TestBuildCheck(unittest.TestCase):
+class TestSmartBuildMake(unittest.TestCase):
+    """The build check is gone: building now ALWAYS means the smart build
+    running a real make (no simulated fallback)."""
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="pokeforge-bc-")
         self.db = Database(os.path.join(self.tmp, "t.db"))
+        self._real_locate = smart_builder._locate_devkitarm
+        smart_builder._locate_devkitarm = lambda: "/usr/fake-devkitarm/bin"
 
     def tearDown(self):
+        smart_builder._locate_devkitarm = self._real_locate
         self.db.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_simulated_check_detects_duplicates(self):
-        p = seed_demo_project(self.db)
-        # inject a duplicate species id directly (the app layer prevents this,
-        # but the checker must still defend against legacy/hand-edited data)
-        species = self.db.list_entities("species", p["id"])
-        self.db.conn.execute(
-            "INSERT INTO species(id, project_id, constant_name, species_id, species_name,"
-            " base_hp, base_attack, base_defense, base_speed, base_sp_attack,"
-            " base_sp_defense, types, abilities, egg_groups, flags, created_at,"
-            " updated_at) VALUES('duprow', ?, 'SPECIES_DUP', ?, 'Dup', 1, 1, 1, 1, 1, 1,"
-            " '[]', '[]', '[]', '[]', ?, ?)",
-            (p["id"], species[0]["species_id"], "2024-01-01", "2024-01-01"))
-        self.db.conn.commit()
-        result = build_check.run_build_check(self.db, p["id"], prefer_make=False)
-        self.assertFalse(result["ok"])
-        self.assertTrue(any("Duplicate species id" in e["message"] for e in result["errors"]))
-
-    def test_simulated_check_clean(self):
-        p = seed_demo_project(self.db)
-        result = build_check.run_build_check(self.db, p["id"], prefer_make=False)
-        self.assertTrue(result["ok"], msg=str(result["errors"]))
-        self.assertEqual(result["mode"], "simulated")
-
-    def test_real_make(self):
+    def test_real_make_pass(self):
         # tiny fake checkout with a Makefile that always succeeds
         checkout = make_mini_checkout(os.path.join(self.tmp, "exp"))
         p = self.db.create_project("MakeTest", base_path=checkout)
-        result = build_check.run_build_check(self.db, p["id"], prefer_make=True)
+        result = smart_builder.run_smart_build(self.db, p["id"])
         self.assertEqual(result["mode"], "make")
         self.assertTrue(result["ok"])
 
-    def test_real_make_failure(self):
+    def test_real_make_failure_is_reported(self):
         checkout = make_mini_checkout(os.path.join(self.tmp, "expfail"))
         with open(os.path.join(checkout, "Makefile"), "w") as f:
             f.write("all:\n\t@echo 'src/data/pokemon/foo.c:12:5: error: boom' >&2\n\t@exit 2\n")
         p = self.db.create_project("MakeFail", base_path=checkout)
-        result = build_check.run_build_check(self.db, p["id"], prefer_make=True)
+        result = smart_builder.run_smart_build(self.db, p["id"])
         self.assertEqual(result["mode"], "make")
         self.assertFalse(result["ok"])
         self.assertTrue(any("boom" in e["message"] for e in result["errors"]))
+        # unfixable errors stop with guidance instead of looping forever
+        self.assertTrue(result["stop_reason"])
+
+    def test_no_checkout_never_simulates(self):
+        p = seed_demo_project(self.db, bind=False)
+        result = smart_builder.run_smart_build(self.db, p["id"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["mode"], "make")
+        self.assertEqual(result["iterations"], 0)
+        self.assertTrue(any(f["fixer"] == "checkout" for f in result["fixes"]))
 
 
 class TestExporter(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="pokeforge-exp-")
         self.db = Database(os.path.join(self.tmp, "t.db"))
-        self.project = seed_demo_project(self.db)
+        self.project = seed_demo_project(self.db, bind=False)
 
     def tearDown(self):
         self.db.close()

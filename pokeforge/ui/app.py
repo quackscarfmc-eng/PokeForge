@@ -29,6 +29,7 @@ VIEW_EVOLUTIONS = "evolutions"
 VIEW_COMPARER = "comparer"
 VIEW_CALCULATOR = "calculator"
 VIEW_SAFETY = "safety"
+VIEW_FILES = "files"
 VIEW_EXPORT = "export"
 VIEW_SETTINGS = "settings"
 
@@ -76,6 +77,7 @@ class PokeForgeApp(tk.Tk):
         from .views.comparer_view import ComparerView
         from .views.calculator_view import CalculatorView
         from .views.safety_view import SafetyView
+        from .views.files_view import FilesView
         from .views.export_view import ExportView
         from .views.settings_view import SettingsView
         from .project_picker import ProjectPickerView
@@ -94,6 +96,7 @@ class PokeForgeApp(tk.Tk):
             VIEW_COMPARER: ComparerView,
             VIEW_CALCULATOR: CalculatorView,
             VIEW_SAFETY: SafetyView,
+            VIEW_FILES: FilesView,
             VIEW_EXPORT: ExportView,
             VIEW_SETTINGS: SettingsView,
             "project_picker": ProjectPickerView,
@@ -113,7 +116,8 @@ class PokeForgeApp(tk.Tk):
             {"id": VIEW_EVOLUTIONS, "label": "Evolution Chains", "group": "Tools"},
             {"id": VIEW_COMPARER, "label": "Comparer", "group": "Tools"},
             {"id": VIEW_CALCULATOR, "label": "Type Calculator", "group": "Tools"},
-            {"id": VIEW_SAFETY, "label": "Safety Center", "group": "Tools"},
+            {"id": VIEW_SAFETY, "label": "Build & Safety", "group": "Tools"},
+            {"id": VIEW_FILES, "label": "Project Files", "group": "Tools"},
             {"id": VIEW_EXPORT, "label": "Export", "group": "Tools"},
             {"id": VIEW_SETTINGS, "label": "Settings", "group": "Tools"},
         ]
@@ -312,18 +316,32 @@ class PokeForgeApp(tk.Tk):
         NewProjectWizard(self, self)
 
     def _suggest_seed(self):
+        from ..seed import find_demo_base
+        demo_base = find_demo_base(self.db)
+        base_note = ("\n\nThe shipped Axolote Demo Hack bundle was found and will "
+                     "be bound as its pokeemerald-expansion base, with all demo "
+                     "content patched in and ready to compile."
+                     if demo_base else
+                     "\n\nNo expansion checkout bundle found - the project will be "
+                     "created without one (bind one later in Settings or when "
+                     "running the smart build).")
         if messagebox.askyesno(
             "Welcome to PokéForge",
             "No projects yet.\n\nCreate the demo project \"Axolote Demo Hack\" "
             "(2 Pokémon, 1 move, 1 type, 1 ability, 1 item, 1 status, "
-            "5 encounters, 2 trainers)?",
+            "5 encounters, 2 trainers)?%s" % base_note,
             parent=self,
         ):
             p = seed_demo_project(self.db)
             self.set_project(p["id"])
-            self.toast("Demo project created", "success")
+            note = p.get("seed_note")
+            self.app_toast_seed(note)
         else:
             self.show_view("project_picker")
+
+    def app_toast_seed(self, note):
+        self.toast("Demo project created%s"
+                   % (": %s" % note if note else ""), "success")
 
     # ------------------------------------------------------------------
     # Toast / status
@@ -421,10 +439,10 @@ class PokeForgeApp(tk.Tk):
         cmds.append({"label": "Manage projects",
                      "handler": lambda: self.show_view("project_picker")})
         if self.current_project_id:
-            cmds.append({"label": "Run build check",
-                         "handler": lambda: self.show_view(VIEW_SAFETY)})
-            cmds.append({"label": "Smart build (auto-fix)",
+            cmds.append({"label": "Build ROM (smart build)",
                          "handler": lambda: self.show_view(VIEW_SAFETY, run_smart=True)})
+            cmds.append({"label": "Browse project files",
+                         "handler": lambda: self.show_view(VIEW_FILES)})
             cmds.append({"label": "Create backup",
                          "handler": self._quick_backup})
             cmds.append({"label": "Seed demo project",

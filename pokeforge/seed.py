@@ -4,27 +4,124 @@
 # and 2 trainers — all using constants and graphics that exist in the
 # CURRENT pokeemerald-expansion, so the project compiles against a real
 # checkout as soon as one is bound.
+#
+# When the shipped "Axolote Demo Hack" bundle is found on disk (a real
+# pokeemerald-expansion checkout with the demo patches pre-applied), the
+# seeder binds it as the project base and re-applies every patch, so the
+# folder is the demo in its entirety: full expansion source + custom
+# content + playable ROM, browsable in the file explorer.
 
 from __future__ import annotations
 
 import json
-from typing import Dict, Any
+import os
+import sys
+from typing import Any, Dict, List, Optional
 
 from .db import Database
 
+DEMO_NAME = "Axolote Demo Hack"
 
-def seed_demo_project(db: Database, name: str = "Axolote Demo Hack") -> Dict[str, Any]:
+# The demo bundle layout (extractable anywhere):
+#   AxoloteDemoHack/
+#     Axolote Demo Hack.gba   <- playable ROM
+#     README.txt
+#     base/                   <- full pokeemerald-expansion checkout (patched)
+_DEMO_DIR_NAMES = ("AxoloteDemoHack", "Axolote Demo Hack", "axolote-demo-hack")
+
+
+def _exe_dir() -> str:
+    """Directory of the running binary / script (works for the Nuitka
+    onefile build too: sys.argv[0] is the extracted executable)."""
+    try:
+        return os.path.dirname(os.path.abspath(sys.argv[0]))
+    except Exception:
+        return os.getcwd()
+
+
+def demo_base_candidates() -> List[str]:
+    """Every location the shipped demo bundle might live, best guess first."""
+    home = os.path.expanduser("~")
+    cands: List[str] = []
+    env = os.environ.get("POKEFORGE_DEMO_BASE")
+    if env:
+        cands.append(env)
+    cands.append(os.path.join(home, "PokeForge", "AxoloteDemoHack", "base"))
+    for root in (_exe_dir(), os.path.dirname(_exe_dir()), os.getcwd()):
+        for name in _DEMO_DIR_NAMES:
+            cands.append(os.path.join(root, name, "base"))
+    cands.append(os.path.join(home, "AxoloteDemoHack", "base"))
+    # sandbox / development default
+    cands.append("/home/z/my-project/workspace/AxoloteDemoHack/base")
+    return cands
+
+
+def find_demo_base(db: Optional[Database] = None) -> Optional[str]:
+    """Locate the demo bundle's expansion checkout. Accepts either the
+    checkout itself or the bundle folder that contains `base/`."""
+    from .services import projects as project_mgr
+
+    def check(path: str) -> Optional[str]:
+        if not path:
+            return None
+        path = os.path.abspath(os.path.expanduser(path))
+        if project_mgr.is_expansion_checkout(path):
+            return path
+        inner = os.path.join(path, "base")
+        if project_mgr.is_expansion_checkout(inner):
+            return inner
+        return None
+
+    # 1. an explicit override always wins
+    for cand in demo_base_candidates():
+        hit = check(cand)
+        if hit:
+            if db is not None:
+                try:
+                    db.set_setting("demo_base_path", hit)
+                except Exception:
+                    pass
+            return hit
+    # 2. a path remembered from an earlier run
+    if db is not None:
+        try:
+            remembered = db.get_setting("demo_base_path")
+        except Exception:
+            remembered = None
+        if remembered:
+            hit = check(remembered)
+            if hit:
+                return hit
+    return None
+
+
+def seed_demo_project(db: Database, name: str = DEMO_NAME,
+                      base_path: Optional[str] = None,
+                      bind: bool = True) -> Dict[str, Any]:
+    """Create the demo project.
+
+    bind=True (default) auto-binds the shipped demo bundle when one can be
+    found (the normal app flow); tests pass bind=False to stay isolated.
+    base_path, when given, is bound verbatim.
+    """
     # Wipe any previous demo project with the same name
     for p in db.list_projects():
         if p["name"] == name:
             db.delete_project(p["id"])
 
+    bound_note = ""
+    if base_path is not None:
+        base = base_path or None
+    elif bind:
+        base = find_demo_base(db)
+    else:
+        base = None
     project = db.create_project(
         name=name,
         description="Sample project showcasing PokeForge's custom-content workflow. "
-                    "Bind a pokeemerald-expansion checkout, apply the content and run "
-                    "a build check to get a playable ROM with Stelluxe and Embrix "
-                    "waiting on Route 101.",
+                    "A real pokeemerald-expansion checkout is bound as the base; "
+                    "run the smart build to compile a playable ROM with Stelluxe "
+                    "and Embrix available right in the starter towns.",
         base_path=None,
         expansion_version=None,
     )
@@ -213,4 +310,34 @@ def seed_demo_project(db: Database, name: str = "Axolote Demo Hack") -> Dict[str
         ],
     })
 
-    return db.get_project(pid)
+    # ------------------------------------------------------------------
+    # Bind the real pokeemerald-expansion base when one is available and
+    # apply every demo patch through the standard apply engine, so the
+    # folder holds the demo in its entirety (browsable in the OS file
+    # explorer, ready for a real `make`).
+    # ------------------------------------------------------------------
+    if base:
+        from .services import apply_engine, projects as project_mgr
+
+        if project_mgr.is_expansion_checkout(base):
+            version = project_mgr.detect_expansion_version(base)
+            updates: Dict[str, Any] = {"base_path": base}
+            if version:
+                updates["expansion_version"] = version
+            updates.update(project_mgr.detect_next_ids(base) or {})
+            db.update_project(pid, updates)
+            db.set_setting("demo_base_path", base)
+            try:
+                result = apply_engine.resync_all_files(db, pid)
+                n_files = len(result.get("files") or [])
+                bound_note = ("%d patched file(s) applied to %s"
+                              % (n_files, base))
+            except Exception as e:  # read-only folder, permissions, ...
+                bound_note = "could not patch the checkout: %s" % e
+        else:
+            bound_note = "not a pokeemerald-expansion checkout: %s" % base
+
+    project = db.get_project(pid)
+    if bound_note:
+        project["seed_note"] = bound_note
+    return project

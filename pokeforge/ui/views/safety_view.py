@@ -1,15 +1,17 @@
-# PokeForge — Safety Center view (port of safety-view.tsx)
-# Build checks (real make or simulated) + backups + plan history.
+# PokeForge — Build & Safety view (port of safety-view.tsx)
+# Smart builds (real make + auto-fix loop producing a ROM), backups and
+# plan history. The old passive "build check" was replaced by the smart
+# build: every build is real, every fixable problem is fixed.
 
 from __future__ import annotations
 
 import os
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, filedialog, messagebox
 from typing import Any, Dict
 
-from ...services import apply_engine, build_check as build_check_service
+from ...services import apply_engine
 from ...services import projects as project_mgr
 from ...services import smart_builder as smart_builder_service
 from ..build_progress import BuildProgressDialog
@@ -24,14 +26,13 @@ class SafetyView(tk.Frame):
         self.app = app
         self.checking = False
         PageHeader(
-            self, "Safety Center",
-            "Build checks, smart-build auto-repairs, and rollbacks with backups.",
+            self, "Build & Safety",
+            "Smart build: a REAL make against your pokeemerald-expansion base, "
+            "auto-fixing what it can, until a playable ROM is produced.",
             actions=[
-                ttk.Button(self, text="+ Create backup", style="Primary.TButton",
-                           command=self.on_backup),
-                ttk.Button(self, text="Smart build (auto-fix)", style="Primary.TButton",
+                ttk.Button(self, text="+ Create backup", command=self.on_backup),
+                ttk.Button(self, text="Build ROM (smart build)", style="Primary.TButton",
                            command=self.on_smart_build),
-                ttk.Button(self, text="Run build check", command=self.on_build_check),
             ],
         ).pack(fill="x", padx=24, pady=(20, 8))
 
@@ -64,17 +65,20 @@ class SafetyView(tk.Frame):
     def _build_checks_card(self, parent):
         card = tk.Frame(parent, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
         card.grid(row=0, column=0, sticky="nsew")
-        tk.Label(card, text="Build checks", bg=SURFACE, fg=FG,
+        tk.Label(card, text="Smart builds", bg=SURFACE, fg=FG,
                  font=("DejaVu Sans", 11, "bold")).pack(anchor="w", padx=12, pady=(10, 2))
         project = self.app.project
-        mode_note = "simulated (no checkout configured)"
         if project and project.get("base_path"):
             if project_mgr.is_expansion_checkout(project["base_path"]):
                 mode_note = "real make in %s" % project["base_path"]
             else:
-                mode_note = "simulated (checkout path invalid)"
-        tk.Label(card, text="Mode: %s" % mode_note, bg=SURFACE, fg=MUTED,
-                 font=("DejaVu Sans", 8)).pack(anchor="w", padx=12, pady=(0, 6))
+                mode_note = ("checkout path invalid (%s) — rebind it in Settings"
+                             % project["base_path"])
+        else:
+            mode_note = "no checkout bound — bind one before building (Settings)"
+        tk.Label(card, text="Base: %s" % mode_note, bg=SURFACE, fg=MUTED,
+                 font=("DejaVu Sans", 8), wraplength=560, justify="left").pack(
+            anchor="w", padx=12, pady=(0, 6))
         self.checks_frame = tk.Frame(card, bg=SURFACE)
         self.checks_frame.pack(fill="both", expand=False, padx=12, pady=(0, 12))
         self._render_checks()
@@ -85,7 +89,8 @@ class SafetyView(tk.Frame):
         checks = self.app.db.list_build_checks(self.app.current_project_id, limit=8)
         if not checks:
             tk.Label(self.checks_frame,
-                     text="No build checks yet — run one to validate your content.",
+                     text="No builds yet — run the smart build to compile your "
+                          "project into a playable ROM.",
                      bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 9)).pack(pady=8,
                                                                           anchor="w")
             return
@@ -183,6 +188,58 @@ class SafetyView(tk.Frame):
 
     # ------------------------------------------------------------------ actions
 
+    def _ensure_base_bound(self) -> bool:
+        """The smart build runs a REAL make, so the project must have a
+        pokeemerald-expansion checkout bound. Offer to bind the demo
+        bundle (or any checkout) when none is."""
+        project = self.app.project or {}
+        base = project.get("base_path")
+        if base and project_mgr.is_expansion_checkout(base):
+            return True
+        answer = messagebox.askyesnocancel(
+            "No expansion checkout bound",
+            "The smart build compiles a REAL ROM with make, so the project "
+            "needs a pokeemerald-expansion checkout as its base.\n\n"
+            "Bind one now?\n"
+            "(Yes: pick the extracted \"Axolote Demo Hack\" folder or any "
+            "expansion checkout - No: open Settings to configure it there)",
+            parent=self)
+        if answer is None:
+            return False
+        if answer is False:
+            self.app.show_view("settings")
+            return False
+        picked = filedialog.askdirectory(
+            parent=self, title="Choose the Axolote Demo Hack folder (or any "
+                               "pokeemerald-expansion checkout)")
+        if not picked:
+            return False
+        base = picked
+        if not project_mgr.is_expansion_checkout(base):
+            base = os.path.join(picked, "base")
+        if not project_mgr.is_expansion_checkout(base):
+            messagebox.showerror(
+                "Not a checkout",
+                "That folder is not a pokeemerald-expansion checkout\n"
+                "(missing Makefile / include / src tree):\n%s" % picked,
+                parent=self)
+            return False
+        version = project_mgr.detect_expansion_version(base)
+        updates = {"base_path": os.path.abspath(base)}
+        if version:
+            updates["expansion_version"] = version
+        updates.update(project_mgr.detect_next_ids(base) or {})
+        self.app.db.update_project(self.app.current_project_id, updates)
+        self.app.db.set_setting("demo_base_path", os.path.abspath(base))
+        # apply all project patches to the freshly bound base so the folder
+        # really contains this project's custom content
+        try:
+            apply_engine.resync_all_files(self.app.db, self.app.current_project_id)
+        except Exception:
+            pass
+        self.app.toast("Expansion checkout bound", "success")
+        return True
+
     def _spawn_build_worker(self, dialog: BuildProgressDialog, run_callable,
                             on_complete):
         """Run a build service call on a worker thread, streaming events into
@@ -213,10 +270,12 @@ class SafetyView(tk.Frame):
                          name="pokeforge-build").start()
 
     def on_smart_build(self):
-        """Smart build: diagnose -> fix -> rebuild until the ROM links or
-        nothing fixable remains. Streams everything into the live progress
-        window."""
+        """Smart build: preflight -> REAL make -> diagnose -> fix -> rebuild
+        until a playable ROM is produced. Streams everything into the live
+        progress window."""
         if self.checking or not self.app.current_project_id:
+            return
+        if not self._ensure_base_bound():
             return
         self.checking = True
         project = self.app.project or {}
@@ -232,10 +291,10 @@ class SafetyView(tk.Frame):
 
         dlg = BuildProgressDialog(
             self, title="Smart build - PokeForge",
-            subtitle="Project: %s" % project.get("name", ""),
+            subtitle="Project: %s - real make + auto-fix loop" % project.get("name", ""),
             on_cancel=cancel_event.set, on_complete=complete)
-        dlg.log_line("Smart build: pre-flight checks, then make + auto-fix "
-                     "loop (detect -> fix -> rebuild)", "note")
+        dlg.log_line("Smart build: pre-flight checks, then a REAL make with the "
+                     "auto-fix loop (detect -> fix -> rebuild -> ROM)", "note")
         self.status_line.configure(
             text="Smart build running - see the live progress window "
                  "(a real make can take several minutes)", fg=WARNING)
@@ -243,7 +302,7 @@ class SafetyView(tk.Frame):
         def run():
             return smart_builder_service.run_smart_build(
                 self.app.db, self.app.current_project_id,
-                prefer_make=True, on_event=dlg.emit, cancel=cancel_event)
+                on_event=dlg.emit, cancel=cancel_event)
 
         self._spawn_build_worker(dlg, run, complete)
 
@@ -252,91 +311,37 @@ class SafetyView(tk.Frame):
         n_fixes = len([f for f in result["fixes"] if f.get("changed")])
         n_err = len(result["errors"])
         if result.get("cancelled"):
-            text = "Smart build cancelled after %d iteration(s)" % result["iterations"]
+            text = "Smart build cancelled after %d pass(es)" % result["iterations"]
             self.status_line.configure(text=text, fg=WARNING)
             self.app.toast("Smart build cancelled", "info")
         elif ok:
-            text = "Smart build PASSED after %d iteration(s), %d auto-fix(es) applied" % (
+            text = "ROM built after %d pass(es), %d auto-fix(es) applied" % (
                 result["iterations"], n_fixes)
             rom = result.get("rom") or {}
             if rom.get("found"):
-                text += " - ROM %s (%.1f MB, %s/%s)" % (
-                    os.path.basename(rom["path"]), rom["size"] / 1048576.0,
-                    rom.get("title", "?"), rom.get("code", "?"))
+                shown = rom.get("output_path") or rom["path"]
+                text += " - %s (%.1f MB)" % (shown, rom["size"] / 1048576.0)
             self.status_line.configure(text=text, fg=SUCCESS)
-            self.app.toast("Smart build passed - %d auto-fix(es)" % n_fixes, "success")
+            self.app.toast("ROM built - %d auto-fix(es)" % n_fixes, "success")
         else:
             text = "Smart build stopped: %s - %d error(s) remain" % (
                 result.get("stop_reason") or "build failed", n_err)
             self.status_line.configure(text=text, fg=DANGER)
-            self.app.toast("Smart build could not fix everything", "error")
+            self.app.toast("Smart build could not produce a ROM", "error")
         self._render_checks()
         self.app._refresh_topbar()
-
-    def on_build_check(self):
-        if self.checking or not self.app.current_project_id:
-            return
-        self.checking = True
-        project = self.app.project or {}
-        cancel_event = threading.Event()
-
-        def complete(data):
-            self.checking = False
-            result = data.get("result")
-            if result is None:
-                self._fail_build_build_view(str(data.get("error")))
-                return
-            ok = result["ok"]
-            n_err = len(result["errors"])
-            self.status_line.configure(
-                text=("Build check passed (%s)" % result["mode"]) if ok
-                else "Build failed with %d error(s) (%s)" % (n_err, result["mode"]),
-                fg=SUCCESS if ok else DANGER)
-            self.app.toast("Build check passed" if ok
-                           else "Build failed with %d error(s)" % n_err,
-                           "success" if ok else "error")
-            self._render_checks()
-            self.app._refresh_topbar()
-            # the plain check has no engine 'done' event - synthesize one so
-            # the dialog reaches a proper final state
-            dlg.emit("done", ok=ok, cancelled=False, fixes=[],
-                     iterations=1, errors=result.get("errors") or [],
-                     stop_reason=None if ok
-                     else "%d error(s) found by the check" % n_err,
-                     rom={"found": False},
-                     duration_ms=(result.get("check") or {}).get("duration_ms", 0))
-
-        dlg = BuildProgressDialog(
-            self, title="Build check - PokeForge",
-            subtitle="Project: %s (plain check - no auto-fixes)"
-                     % project.get("name", ""),
-            on_cancel=cancel_event.set, on_complete=complete)
-        self.status_line.configure(
-            text="Build check running - see the live progress window",
-            fg=WARNING)
-
-        def on_output(line, stream):
-            dlg.emit("make-output", line=line, stream=stream)
-
-        def run():
-            return build_check_service.run_build_check(
-                self.app.db, self.app.current_project_id,
-                prefer_make=True, triggered_by="manual",
-                on_output=on_output, cancel=cancel_event)
-
-        self._spawn_build_worker(dlg, run, complete)
 
     def _fail_build_build_view(self, message: str):
         """The worker crashed before producing a result (dialog already
         shows the error through its fail() path)."""
-        self.status_line.configure(text="Build check failed to run: %s" % message,
+        self.status_line.configure(text="Smart build failed to run: %s" % message,
                                    fg=DANGER)
-        self.app.toast("Build check failed to run", "error")
+        self.app.toast("Smart build failed to run", "error")
         self._render_checks()
 
     def _show_check_details(self, check):
         win = tk.Toplevel(self)
-        win.title("Build check %s" % check["created_at"][:19])
+        win.title("Smart build %s" % check["created_at"][:19])
         win.configure(bg=BG)
         win.geometry("860x600")
         wrap = tk.Frame(win, bg=BG, padx=12, pady=10)

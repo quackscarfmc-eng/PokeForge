@@ -7,7 +7,7 @@ import os
 import shutil
 import sys
 
-DEMO_DB = "/home/z/my-project/workspace/AxoloteDemoHack/demo.db"
+DEMO_DB = "/home/z/my-project/workspace/sandbox-artifacts/demo.db"
 WORK_DB = "/tmp/pokeforge-demo-gui.db"
 SCREEN_DIR = os.environ.get("POKEFORGE_SCREENSHOTS", "/tmp/pokeforge-screens")
 os.makedirs(SCREEN_DIR, exist_ok=True)
@@ -56,8 +56,9 @@ def main():
         ("species", "demo-02-species"),
         ("encounters", "demo-03-encounters"),
         ("trainers", "demo-04-trainers"),
-        ("safety", "demo-05-safety"),
-        ("settings", "demo-06-settings"),
+        ("safety", "demo-05-build-safety"),
+        ("files", "demo-06-project-files"),
+        ("settings", "demo-07-settings"),
     ]:
         app.show_view(view)
         for _ in range(10):
@@ -100,7 +101,7 @@ def main():
                     for _ in range(8):
                         app.update()
                         app.after(20)
-                    shot(app, "demo-07-plan")
+                    shot(app, "demo-08-plan")
                 break
     except Exception as e:
         print("plan dialog skipped:", e)

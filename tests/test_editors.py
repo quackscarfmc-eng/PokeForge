@@ -19,7 +19,7 @@ def main():
     from pokeforge.ui.app import PokeForgeApp
 
     db = Database(os.environ["POKEFORGE_DB"])
-    project = seed_demo_project(db, "Editor E2E")
+    project = seed_demo_project(db, "Editor E2E", bind=False)
 
     app = PokeForgeApp()
     # reuse the app's own connection for verification

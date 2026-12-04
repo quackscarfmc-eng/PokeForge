@@ -140,7 +140,7 @@ def main():
     os.environ["POKEFORGE_DB"] = db_path
 
     db = Database(db_path)
-    pid = seed_demo_project(db, "Axolote Demo Hack")["id"]
+    pid = seed_demo_project(db, "Axolote Demo Hack", bind=False)["id"]
     checkout = make_mini_checkout(os.path.join(tmp, "expansion"))
     db.update_project(pid, {"base_path": checkout})
     apply_engine.resync_all_files(db, pid)

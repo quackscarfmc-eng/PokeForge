@@ -27,7 +27,8 @@ STEPS = [
     ("2", "Validate", "Run validation to catch errors (bad IDs, unknown types)."),
     ("3", "Dry-Run", "Generate a change plan: which files change & risk level."),
     ("4", "Apply", "Auto-backup, then patch your expansion checkout."),
-    ("5", "Build", "Run the build check (make) to confirm nothing breaks."),
+    ("5", "Build", "Smart-build the ROM (real make): issues are auto-fixed "
+               "until a playable .gba is produced."),
 ]
 
 
@@ -148,7 +149,7 @@ class DashboardView(tk.Frame):
         safety_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         tk.Label(safety_card, text="Shield Safety Score", bg=SURFACE, fg=SUCCESS,
                  font=("DejaVu Sans", 10, "bold")).pack(anchor="w", padx=12, pady=(10, 0))
-        tk.Label(safety_card, text="Backups + build checks + content", bg=SURFACE, fg=MUTED,
+        tk.Label(safety_card, text="Backups + smart builds + content", bg=SURFACE, fg=MUTED,
                  font=("DejaVu Sans", 8)).pack(anchor="w", padx=12)
         total_custom = sum(counts.get(c["id"], 0) for c in CARDS)
         score = min(100, 40 + counts.get("backups", 0) * 5 +
@@ -167,7 +168,7 @@ class DashboardView(tk.Frame):
         pills = tk.Frame(safety_card, bg=SURFACE)
         pills.pack(anchor="w", padx=12, pady=8)
         stat_pill(pills, "Backups", counts.get("backups", 0)).pack(side="left", padx=(0, 6))
-        stat_pill(pills, "Build checks", counts.get("buildChecks", 0)).pack(side="left")
+        stat_pill(pills, "Smart builds", counts.get("buildChecks", 0)).pack(side="left")
         ttk.Button(safety_card, text="Open Safety Center ->",
                    command=lambda: app.navigate("safety")).pack(anchor="w", padx=12, pady=(0, 12))
 
@@ -246,10 +247,10 @@ class DashboardView(tk.Frame):
         last = checks[0] if checks else None
         icon = "OK" if (last and last["ok"]) else "X" if last else "o"
         color = SUCCESS if (last and last["ok"]) else DANGER if last else MUTED
-        tk.Label(card, text="%s Last build check" % icon, bg=SURFACE, fg=color,
+        tk.Label(card, text="%s Last smart build" % icon, bg=SURFACE, fg=color,
                  font=("DejaVu Sans", 10, "bold")).pack(anchor="w", padx=12, pady=(10, 0))
         tk.Label(card, text=(last["created_at"][:19].replace("T", " ") if last
-                             else "No build checks run yet"),
+                             else "No builds run yet"),
                  bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 8)).pack(anchor="w", padx=12)
         if last:
             pills = tk.Frame(card, bg=SURFACE)
@@ -275,11 +276,13 @@ class DashboardView(tk.Frame):
             wrap = tk.Frame(card, bg=SURFACE)
             wrap.pack(fill="both", expand=True, padx=12, pady=8)
             PokeballIcon(wrap, 36).pack(pady=(4, 4))
-            tk.Label(wrap, text="Run a build check to validate your custom content "
-                                "compiles cleanly.", bg=SURFACE, fg=MUTED,
+            tk.Label(wrap, text="Smart-build the project into a playable ROM - "
+                                "a real make that auto-fixes what it can.",
+                     bg=SURFACE, fg=MUTED,
                      wraplength=420, font=("DejaVu Sans", 9)).pack()
-            ttk.Button(wrap, text="Run build check", style="Primary.TButton",
-                       command=lambda: self.app.navigate("safety")).pack(pady=(8, 8))
+            ttk.Button(wrap, text="Build ROM (smart build)", style="Primary.TButton",
+                       command=lambda: self.app.show_view("safety",
+                                                          run_smart=True)).pack(pady=(8, 8))
 
     def _activity_card(self):
         if not self.app.current_project_id:
@@ -288,7 +291,7 @@ class DashboardView(tk.Frame):
         card.pack(fill="x", padx=24, pady=(10, 0))
         tk.Label(card, text="Recent Activity", bg=SURFACE, fg=FG,
                  font=("DejaVu Sans", 11, "bold")).pack(anchor="w", padx=14, pady=(10, 0))
-        tk.Label(card, text="Latest backups and build checks", bg=SURFACE, fg=MUTED,
+        tk.Label(card, text="Latest backups and smart builds", bg=SURFACE, fg=MUTED,
                  font=("DejaVu Sans", 8)).pack(anchor="w", padx=14)
         list_box = tk.Frame(card, bg=SURFACE)
         list_box.pack(fill="x", padx=14, pady=(4, 12))
@@ -302,7 +305,7 @@ class DashboardView(tk.Frame):
         items.sort(key=lambda x: x[2], reverse=True)
         items = items[:8]
         if not items:
-            tk.Label(list_box, text="No activity yet. Run a build check or create a backup.",
+            tk.Label(list_box, text="No activity yet. Run a smart build or create a backup.",
                      bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 9)).pack(pady=10)
             return
         for kind, label, when, detail in items:

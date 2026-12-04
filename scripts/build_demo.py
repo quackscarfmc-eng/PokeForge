@@ -38,7 +38,7 @@ def main():
 
     db = Database(args.db)
     print("== seeding demo project ==")
-    project = seed_demo_project(db, "Axolote Demo Hack")
+    project = seed_demo_project(db, "Axolote Demo Hack", bind=False)
     pid = project["id"]
 
     print("== binding real pokeemerald-expansion checkout ==")
@@ -103,27 +103,26 @@ def main():
         print("== skipping make (--no-make) ==")
         return 0
 
-    print("== building the ROM (make) ==")
-    env = dict(os.environ)
-    dkp = "/home/z/dkroot/opt/devkitpro"
-    if os.path.isdir(os.path.join(dkp, "devkitARM", "bin")):
-        env["DEVKITPRO"] = dkp
-        env["DEVKITARM"] = os.path.join(dkp, "devkitARM")
-        env["PATH"] = (os.path.join(dkp, "devkitARM", "bin")
-                       + os.pathsep + os.path.join(dkp, "tools", "bin")
-                       + os.pathsep + env.get("PATH", ""))
+    print("== building the ROM (smart builder: real make) ==")
+    from pokeforge.services import smart_builder
     start = time.time()
-    proc = subprocess.run(["make", "-j%d" % (os.cpu_count() or 2)],
-                          cwd=args.base, capture_output=True, text=True, env=env)
+    result = smart_builder.run_smart_build(
+        db, pid, jobs=os.cpu_count() or 2, make_timeout=3600)
     dur = int(time.time() - start)
-    print("   make exit=%d in %ds" % (proc.returncode, dur))
-    if proc.returncode != 0:
-        tail = "\n".join((proc.stdout + proc.stderr).splitlines()[-60:])
+    print("   smart build: ok=%s mode=%s iterations=%s in %ds"
+          % (result["ok"], result["mode"], result["iterations"], dur))
+    for fix in result["fixes"]:
+        print("   fix [%s] %s: %s" % ("changed" if fix["changed"] else "noted",
+                                      fix["fixer"], fix["title"]))
+    if not result["ok"]:
+        print("   stop reason:", result.get("stop_reason"))
+        tail = "\n".join((result.get("stderr") or "").splitlines()[-40:])
         print(tail)
         return 1
-    rom = os.path.join(args.base, "pokeemerald.gba")
-    size = os.path.getsize(rom) if os.path.isfile(rom) else 0
-    print("   ROM: %s (%d bytes, %.1f MB)" % (rom, size, size / 1048576))
+    rom = result.get("rom") or {}
+    out = rom.get("output_path") or rom.get("path") or ""
+    size = rom.get("size") or 0
+    print("   ROM: %s (%d bytes, %.1f MB)" % (out, size, size / 1048576))
     print("ALL-OK")
     return 0
 

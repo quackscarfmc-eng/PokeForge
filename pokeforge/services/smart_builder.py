@@ -1,33 +1,34 @@
 # PokeForge — smart builder
 #
 # The build check used to be a passive reporter: run `make`, list the
-# problems, stop. The smart builder turns it into an active repair loop:
+# problems, stop. The smart build replaces it entirely and is an active
+# repair loop that always produces a real ROM:
 #
-#     preflight sanity -> make -> diagnose -> FIX -> make -> ... -> verify ROM
+#     preflight sanity -> make -> diagnose -> FIX -> make -> ... -> ROM
 #
 # Design rules:
+#   * it NEVER simulates: no checkout or no devkitARM toolchain is a
+#     hard stop with guidance, not a fallback to a consistency check;
 #   * every fix is derived from a diagnostic the build itself flagged
 #     (the builder never "guesses" repairs for a healthy checkout);
 #   * all file repairs go through the same apply engine the editors use,
 #     so patches stay idempotent, marker-wrapped and reversible;
+#   * a crashing fixer is quarantined (recorded, build continues) — a
+#     fixer bug must never kill the whole build;
 #   * every repair is recorded in an audit trail (build_checks.fixes_json)
 #     and streamed to the UI through the on_event callback;
 #   * the loop stops as soon as an iteration makes no progress — the
 #     remaining errors are reported with guidance instead of being
-#     retried forever.
-#
-# The builder works in two modes, mirroring build_check:
-#   * "make"       — a real pokeemerald-expansion checkout is configured
-#                    and a toolchain is available (or can be located);
-#   * "simulated"  — no checkout / no toolchain: the consistency
-#                    simulation flags issues, the same loop fixes them at
-#                    the database level.
+#     retried forever;
+#   * on success the linked .gba is copied next to the checkout so the
+#     project folder always contains the playable game.
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -35,7 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import projects as project_mgr
 from . import apply_engine
-from .build_check import (_run_make, _simulate, _devkit_env, parse_gcc_issues)
+from .build_check import (_run_make, _devkit_env, parse_gcc_issues, GCC_ERROR_RE)
 from ..constants import (BODY_COLORS, BUILTIN_ABILITIES, EGG_GROUPS, GROWTH_RATES,
                          MOVE_CATEGORIES, MOVE_TARGETS, POKEMON_TYPES)
 from ..db import Database
@@ -167,7 +168,6 @@ class _Ctx:
         self.fixes: List[Dict[str, Any]] = []
         self.error_signatures: List[Tuple[Tuple[str, int, str], ...]] = []
         self.clean_done = False
-        self.warning_sweep_done = False
 
     # -- helpers ------------------------------------------------------------
 
@@ -928,137 +928,6 @@ MAKE_FIXERS: List[_Fixer] = [
 
 
 # ---------------------------------------------------------------------------
-# Fixers (simulated mode)
-# ---------------------------------------------------------------------------
-
-_DUP_ID_RE = re.compile(
-    r"Duplicate (species|move|type) id (\d+)(?: \(([^&]+)&([^)]+)\))?")
-_UNKNOWN_TYPE_RE = re.compile(r"(\w+) references unknown type (\w+)")
-
-
-class SimDuplicateIdFixer(_Fixer):
-    id = "sim-duplicate-id"
-    label = "Reassign duplicate ids"
-
-    def matches(self, ctx: _Ctx) -> bool:
-        return any(_DUP_ID_RE.search(d.message) for d in ctx.diagnostics)
-
-    def apply(self, ctx: _Ctx) -> Optional[Dict[str, Any]]:
-        notes: List[str] = []
-        for kind, col in (("species", "species_id"), ("moves", "move_id"),
-                          ("types", "type_id")):
-            rows = ctx.db.list_entities(kind, ctx.project_id)
-            seen: Dict[int, str] = {}
-            used = {r[col] for r in rows}
-            nxt = (max(used) + 1) if used else 1
-            for r in rows:
-                if r[col] in seen:
-                    old = r[col]
-                    while nxt in used:
-                        nxt += 1
-                    ctx.db.update_entity(kind, r["id"], {col: nxt})
-                    used.add(nxt)
-                    notes.append("%s %s: id %d -> %d"
-                                 % (kind, r["constant_name"], old, nxt))
-                else:
-                    seen[r[col]] = r["constant_name"]
-        if not notes:
-            return None
-        if ctx.base_path:
-            apply_engine.resync_all_files(ctx.db, ctx.project_id)
-        return _mkfix(self.id, "Reassigned duplicate ids", "; ".join(notes),
-                      changed=True)
-
-
-class SimUnknownTypeFixer(_Fixer):
-    id = "sim-unknown-type"
-    label = "Fix unknown type references"
-
-    def matches(self, ctx: _Ctx) -> bool:
-        return any(_UNKNOWN_TYPE_RE.search(d.message) for d in ctx.diagnostics)
-
-    def apply(self, ctx: _Ctx) -> Optional[Dict[str, Any]]:
-        notes: List[str] = []
-        db_types = {r["constant_name"].upper(): r["constant_name"]
-                    for r in ctx.db.list_entities("types", ctx.project_id)}
-        for row in ctx.db.list_entities("species", ctx.project_id):
-            types = list(row.get("types") or [])
-            new_types = []
-            changed = False
-            for t in types:
-                if t in _BUILTIN_TYPE_CONSTS or t in db_types.values():
-                    new_types.append(t)
-                elif t.upper() in db_types:
-                    new_types.append(db_types[t.upper()])
-                    changed = True
-                    notes.append("%s: %s -> %s" % (row["constant_name"], t,
-                                                   db_types[t.upper()]))
-                else:
-                    new_types.append("TYPE_NORMAL")
-                    changed = True
-                    notes.append("%s: %s -> TYPE_NORMAL" % (row["constant_name"], t))
-            if changed:
-                ctx.db.update_entity("species", row["id"], {"types": new_types})
-        if not notes:
-            return None
-        if ctx.base_path:
-            apply_engine.resync_all_files(ctx.db, ctx.project_id)
-        return _mkfix(self.id, "Replaced unknown type references", "; ".join(notes),
-                      changed=True)
-
-
-class SimPendingPlanFixer(_Fixer):
-    id = "sim-pending-plan"
-    label = "Apply pending plan"
-
-    def matches(self, ctx: _Ctx) -> bool:
-        return any("validated but not marked applied" in d.message
-                   for d in ctx.diagnostics)
-
-    def apply(self, ctx: _Ctx) -> Optional[Dict[str, Any]]:
-        for p in ctx.db.list_plans(ctx.project_id, limit=10):
-            if p["status"] == "validated" and not p["is_blocked"]:
-                result = apply_engine.apply_plan(ctx.db, p["id"])
-                files = [f["path"] for f in result.get("files") or []]
-                return _mkfix(self.id, 'Applied pending plan "%s"' % p["summary"],
-                              "Applied through the standard engine (backup taken).",
-                              files=files, changed=True)
-        return None
-
-
-class SimExpansionVersionFixer(_Fixer):
-    id = "sim-expansion-version"
-    label = "Detect expansion version"
-
-    def matches(self, ctx: _Ctx) -> bool:
-        return any("Expansion version not set" in d.message for d in ctx.diagnostics)
-
-    def apply(self, ctx: _Ctx) -> Optional[Dict[str, Any]]:
-        if not ctx.base_path:
-            return None
-        version = project_mgr.detect_expansion_version(ctx.base_path)
-        if not version:
-            return _mkfix(self.id, "Could not detect version",
-                          "No git tags in the checkout.", changed=False)
-        ctx.db.update_project(ctx.project_id, {"expansion_version": version})
-        return _mkfix(self.id, "Expansion version set", "Detected %s" % version,
-                      changed=True)
-
-
-def _sim_warnings(ctx: _Ctx) -> List[str]:
-    """Warning strings of the last simulated run (pseudo-diagnostics)."""
-    return [d.message for d in ctx.diagnostics if d.kind == "warning"]
-
-
-SIM_FIXERS: List[_Fixer] = [
-    SimDuplicateIdFixer(),
-    SimUnknownTypeFixer(),
-    SimPendingPlanFixer(),
-    SimExpansionVersionFixer(),
-]
-
-
-# ---------------------------------------------------------------------------
 # ROM verification
 # ---------------------------------------------------------------------------
 
@@ -1097,28 +966,33 @@ def verify_rom(base_path: str) -> Dict[str, Any]:
 
 
 class SmartBuilder:
-    """Diagnose -> fix -> rebuild loop around the build check."""
+    """Diagnose -> fix -> rebuild loop that produces a real ROM.
+
+    There is no simulated mode: the builder runs a REAL make against the
+    project's pokeemerald-expansion checkout. A missing checkout or a
+    missing devkitARM toolchain stops the run with actionable guidance."""
 
     def __init__(
         self,
         db: Database,
         project_id: str,
-        prefer_make: bool = True,
         max_iterations: int = 8,
-        make_timeout: int = 900,
+        make_timeout: int = 2400,
         jobs: Optional[int] = None,
         on_event: Optional[Callable[..., None]] = None,
         make_command: Optional[List[str]] = None,
         cancel: Optional["threading.Event"] = None,
+        require_toolchain: bool = True,
     ):
         self.db = db
         self.project_id = project_id
-        self.prefer_make = prefer_make
         self.max_iterations = max(1, max_iterations)
         self.make_timeout = make_timeout
         self.jobs = jobs
         self.make_command = make_command
         self.cancel = cancel
+        # tests drive a fake `make` without devkitARM installed
+        self.require_toolchain = require_toolchain
         self._on_event = on_event or (lambda *a, **k: None)
 
     # -- events -------------------------------------------------------------
@@ -1134,88 +1008,133 @@ class SmartBuilder:
 
     # -- preflight ------------------------------------------------------------
 
-    def _preflight(self, ctx: _Ctx) -> str:
+    def _preflight(self, ctx: _Ctx) -> bool:
         """Sanity-check the environment and the patched checkout before the
-        first make. Returns the effective mode ('make' or 'simulated')."""
-        mode = "simulated"
-        if self.prefer_make and ctx.base_path and \
-                project_mgr.is_expansion_checkout(ctx.base_path):
-            mode = "make"
-        if mode == "make":
-            # 1. toolchain
-            ctx.env = _devkit_env()
-            if _locate_devkitarm() is None:
-                ctx.emit("note", text="devkitARM not found - falling back to simulated mode")
-                ctx.record(_mkfix(
-                    "toolchain", "devkitARM not found",
-                    "No arm-none-eabi toolchain on this machine; running the "
-                    "simulated consistency check instead.",
-                    changed=False,
-                    guidance="Install devkitPro (devkitARM + gba-tools) from "
-                             "https://devkitpro.org to enable real ROM builds."))
-                mode = "simulated"
-            else:
-                # 2. submodules: init anything git reports as uninitialized
+        first make. Returns True when the real-make loop may run; every
+        failure is recorded as a guidance fix and stops the run."""
+        # 1. a real checkout must be bound - the smart build never simulates
+        if not ctx.base_path or not project_mgr.is_expansion_checkout(ctx.base_path):
+            ctx.emit("note", text="no pokeemerald-expansion checkout bound to this project")
+            ctx.record(_mkfix(
+                "checkout", "No expansion checkout bound",
+                "The smart build runs a REAL make and needs a "
+                "pokeemerald-expansion checkout to compile. This project has "
+                "none configured.",
+                changed=False,
+                guidance="Bind a checkout in Settings (Expansion checkout path) "
+                         "or create a project with New project (clone "
+                         "pokeemerald-expansion, use an existing checkout, or "
+                         "pick the extracted Axolote Demo Hack folder)."))
+            return False
+        # 2. toolchain
+        ctx.env = _devkit_env()
+        if self.require_toolchain and _locate_devkitarm() is None:
+            ctx.emit("note", text="devkitARM not found - a real ROM cannot be compiled")
+            ctx.record(_mkfix(
+                "toolchain", "devkitARM not found",
+                "No arm-none-eabi toolchain was found on this machine, so the "
+                "ROM cannot be compiled.",
+                changed=False,
+                guidance="Install devkitPro (devkitARM + gba-tools) from "
+                         "https://devkitpro.org (DEVKITPRO=/opt/devkitpro, "
+                         "DEVKITARM=$DEVKITPRO/devkitARM), then run the smart "
+                         "build again. The smart build never simulates."))
+            return False
+        # 3. submodules: init anything git reports as uninitialized
+        if os.path.isdir(os.path.join(ctx.base_path, ".git")):
+            try:
+                proc = subprocess.run(
+                    ["git", "submodule", "status"],
+                    cwd=ctx.base_path, capture_output=True, text=True,
+                    timeout=60)
+                uninit = [l.split()[1] for l in (proc.stdout or "").splitlines()
+                          if l.startswith("-")]
+            except (subprocess.TimeoutExpired, OSError):
+                uninit = []
+            if uninit:
+                ctx.record(SubmoduleFixer().apply(ctx) or
+                           _mkfix("submodules", "submodule init attempted",
+                                  "", changed=False))
+        # 4. marker integrity
+        stripped = apply_engine.strip_orphan_marker_blocks(ctx.base_path)
+        if stripped:
+            res = apply_engine.resync_all_files(ctx.db, ctx.project_id)
+            files = [f["path"] for f in res.get("files") or []]
+            ctx.record(_mkfix(
+                "marker-integrity", "Repaired broken patch markers",
+                "Stripped unbalanced marker blocks (%s) and re-applied "
+                "every patch from the database." % ", ".join(stripped),
+                files=files, changed=True))
+        # 5. wild encounters JSON sanity
+        wej = os.path.join(ctx.base_path, "src/data/wild_encounters.json")
+        if os.path.isfile(wej):
+            try:
+                with open(wej, "r", encoding="utf-8") as f:
+                    json.load(f)
+            except (ValueError, OSError):
+                ok = False
                 if os.path.isdir(os.path.join(ctx.base_path, ".git")):
-                    try:
-                        proc = subprocess.run(
-                            ["git", "submodule", "status"],
-                            cwd=ctx.base_path, capture_output=True, text=True,
-                            timeout=60)
-                        uninit = [l.split()[1] for l in (proc.stdout or "").splitlines()
-                                  if l.startswith("-")]
-                    except (subprocess.TimeoutExpired, OSError):
-                        uninit = []
-                    if uninit:
-                        ctx.record(SubmoduleFixer().apply(ctx) or
-                                   _mkfix("submodules", "submodule init attempted",
-                                          "", changed=False))
-                # 3. marker integrity
-                stripped = apply_engine.strip_orphan_marker_blocks(ctx.base_path)
-                if stripped:
+                    proc = subprocess.run(
+                        ["git", "checkout", "--", "src/data/wild_encounters.json"],
+                        cwd=ctx.base_path, capture_output=True, text=True,
+                        timeout=60)
+                    ok = proc.returncode == 0
+                if ok:
                     res = apply_engine.resync_all_files(ctx.db, ctx.project_id)
-                    files = [f["path"] for f in res.get("files") or []]
                     ctx.record(_mkfix(
-                        "marker-integrity", "Repaired broken patch markers",
-                        "Stripped unbalanced marker blocks (%s) and re-applied "
-                        "every patch from the database." % ", ".join(stripped),
-                        files=files, changed=True))
-                # 4. wild encounters JSON sanity
-                wej = os.path.join(ctx.base_path, "src/data/wild_encounters.json")
-                if os.path.isfile(wej):
-                    try:
-                        with open(wej, "r", encoding="utf-8") as f:
-                            json.load(f)
-                    except (ValueError, OSError):
-                        ok = False
-                        if os.path.isdir(os.path.join(ctx.base_path, ".git")):
-                            proc = subprocess.run(
-                                ["git", "checkout", "--", "src/data/wild_encounters.json"],
-                                cwd=ctx.base_path, capture_output=True, text=True,
-                                timeout=60)
-                            ok = proc.returncode == 0
-                        if ok:
-                            res = apply_engine.resync_all_files(ctx.db, ctx.project_id)
-                            ctx.record(_mkfix(
-                                "json-integrity", "Restored wild_encounters.json",
-                                "The file was not valid JSON; restored the upstream "
-                                "copy from git and re-merged all encounter data.",
-                                files=[f["path"] for f in res.get("files") or []],
-                                changed=True))
-                        else:
-                            ctx.record(_mkfix(
-                                "json-integrity", "wild_encounters.json is broken",
-                                "Not valid JSON and the upstream copy could not be "
-                                "restored from git.", changed=False,
-                                guidance="Restore src/data/wild_encounters.json "
-                                         "manually (git checkout -- src/data/"
-                                         "wild_encounters.json) and re-run."))
-        return mode
+                        "json-integrity", "Restored wild_encounters.json",
+                        "The file was not valid JSON; restored the upstream "
+                        "copy from git and re-merged all encounter data.",
+                        files=[f["path"] for f in res.get("files") or []],
+                        changed=True))
+                else:
+                    ctx.record(_mkfix(
+                        "json-integrity", "wild_encounters.json is broken",
+                        "Not valid JSON and the upstream copy could not be "
+                        "restored from git.", changed=False,
+                        guidance="Restore src/data/wild_encounters.json "
+                                 "manually (git checkout -- src/data/"
+                                 "wild_encounters.json) and re-run."))
+        return True
 
     # -- main loop -------------------------------------------------------------
 
     def _progress(self, pct: float, label: str) -> None:
         self.emit("stage", label=label, pct=max(0.0, min(100.0, pct)))
+
+    def _apply_fixer(self, ctx: _Ctx, fixer: _Fixer) -> Optional[Dict[str, Any]]:
+        """Run one fixer, quarantining crashes: a broken fixer is recorded
+        as a NOTED fix so the build continues instead of dying (the fixer
+        set is extensible and must never take the whole run down)."""
+        try:
+            return fixer.apply(ctx)
+        except Exception as e:  # noqa: BLE001 - deliberate quarantine
+            return _mkfix(
+                fixer.id, "Fixer crashed",
+                "%s raised %s: %s" % (fixer.label, type(e).__name__, e),
+                changed=False,
+                guidance="This is a PokeForge bug - the build continues with "
+                         "the remaining fixers. Please report it. The "
+                         "underlying compiler error still needs attention.")
+
+    def _publish_rom(self, ctx: _Ctx, rom: Dict[str, Any],
+                     project: Dict[str, Any]) -> None:
+        """Copy the freshly linked ROM next to the checkout so the project
+        folder always contains the playable game (e.g. AxoloteDemoHack/
+        Axolote Demo Hack.gba)."""
+        if not rom.get("found") or not ctx.base_path:
+            return
+        try:
+            out_dir = os.path.dirname(os.path.abspath(ctx.base_path))
+            safe = re.sub(r"[^\w\-. ]+", "_",
+                          project.get("name") or "pokeforge").strip() or "pokeforge"
+            dest = os.path.join(out_dir, safe + ".gba")
+            if os.path.abspath(dest) != os.path.abspath(rom.get("path") or ""):
+                shutil.copyfile(rom["path"], dest)
+                rom["output_path"] = dest
+                ctx.emit("note", text="ROM published: %s" % dest)
+        except OSError as e:
+            ctx.emit("note", text="Could not copy the ROM next to the checkout: %s" % e)
 
     def run(self) -> Dict[str, Any]:
         start = time.time()
@@ -1227,43 +1146,37 @@ class SmartBuilder:
 
         self.emit("start", project=project.get("name", ""))
         self._progress(2, "Pre-flight checks")
-        mode = self._preflight(ctx)
-        ctx.emit("mode", mode=mode)
+        can_build = self._preflight(ctx)
+        ctx.emit("mode", mode="make")
 
         result: Optional[Dict[str, Any]] = None
         stop_reason = ""
         cancelled = False
-        fixers = MAKE_FIXERS if mode == "make" else SIM_FIXERS
 
         span = 85.0 / self.max_iterations  # progress per iteration
 
-        while ctx.iteration < self.max_iterations:
+        while can_build and ctx.iteration < self.max_iterations:
             if self._cancelled():
                 cancelled = True
                 stop_reason = "Cancelled by user."
                 break
             ctx.iteration += 1
             base_pct = 5 + (ctx.iteration - 1) * span
-            self._progress(base_pct, "Building (iteration %d of %d, %s mode)"
-                           % (ctx.iteration, self.max_iterations, mode))
-            ctx.emit("build-start", iteration=ctx.iteration, mode=mode)
+            self._progress(base_pct, "Building ROM (pass %d of %d)"
+                           % (ctx.iteration, self.max_iterations))
+            ctx.emit("build-start", iteration=ctx.iteration, mode="make")
 
-            if mode == "make":
-                result = _run_make(
-                    ctx.base_path, self.jobs or (os.cpu_count() or 4),
-                    self.make_timeout, env=ctx.env, command=self.make_command,
-                    on_output=lambda line, stream: self.emit(
-                        "make-output", line=line, stream=stream),
-                    cancel=self.cancel)
-                result["mode"] = "make"
-                if result.get("cancelled"):
-                    cancelled = True
-            else:
-                result = _simulate(self.db, self.project_id, project)
-                result["mode"] = "simulated"
+            result = _run_make(
+                ctx.base_path, self.jobs or (os.cpu_count() or 4),
+                self.make_timeout, env=ctx.env, command=self.make_command,
+                on_output=lambda line, stream: self.emit(
+                    "make-output", line=line, stream=stream),
+                cancel=self.cancel)
+            result["mode"] = "make"
+            if result.get("cancelled"):
+                cancelled = True
 
             ctx.update_from_result(result)
-            last_result = result
             ctx.emit("build-done", iteration=ctx.iteration, ok=result["ok"],
                      errors=len(result.get("errors") or []),
                      warnings=len(result.get("warnings") or []),
@@ -1276,78 +1189,72 @@ class SmartBuilder:
                 break
 
             if result["ok"]:
-                # a passing build can still carry fixable warnings (e.g. a
-                # validated-but-unapplied plan) - sweep them once, then
-                # re-verify
-                if not ctx.warning_sweep_done:
-                    ctx.warning_sweep_done = True
-                    self._progress(base_pct + span * 0.5,
-                                   "Checking warnings (iteration %d)" % ctx.iteration)
-                    sweep_progress = False
-                    for fixer in fixers:
-                        if not fixer.matches(ctx):
-                            continue
-                        fix = fixer.apply(ctx)
-                        if fix is not None and ctx.record(fix):
-                            sweep_progress = True
-                    if sweep_progress:
-                        continue
                 break
 
             # -- diagnose & fix
             self._progress(base_pct + span * 0.5,
-                           "Diagnosing %d error(s) (iteration %d)"
+                           "Diagnosing %d error(s) (pass %d)"
                            % (len(result.get("errors") or []), ctx.iteration))
             progress = False
-            for fixer in fixers:
+            for fixer in MAKE_FIXERS:
                 if not fixer.matches(ctx):
                     continue
                 ctx.emit("fix-start", fixer=fixer.label)
-                fix = fixer.apply(ctx)
+                fix = self._apply_fixer(ctx, fixer)
                 if fix is None:
                     continue
                 if ctx.record(fix):
                     progress = True
             self._progress(base_pct + span,
-                           "Fixes applied (iteration %d)" % ctx.iteration)
+                           "Fixes applied (pass %d)" % ctx.iteration)
             if not progress:
                 stop_reason = ("No automatic fix applies to the remaining "
                                "%d error(s)." % len(result.get("errors") or []))
                 break
         else:
-            stop_reason = "Iteration limit (%d) reached." % self.max_iterations
+            if can_build:
+                stop_reason = "Iteration limit (%d) reached." % self.max_iterations
+        if not can_build:
+            stop_reason = ("Pre-flight failed: %s"
+                           % (ctx.fixes[-1]["title"] if ctx.fixes
+                              else "the project is not ready for a real build"))
 
         # -- verify ROM / final state
         if not cancelled:
-            self._progress(92, "Verifying ROM" if mode == "make"
-                           else "Verifying final state")
-        rom = verify_rom(ctx.base_path) if mode == "make" else {"found": False}
-        if mode == "make" and result and result.get("ok") and not rom.get("found"):
-            result["warnings"] = list(result.get("warnings") or []) + [
-                "make succeeded but no .gba was found in the checkout"]
+            self._progress(92, "Verifying ROM")
+        rom = verify_rom(ctx.base_path) if ctx.base_path else {"found": False}
+        if can_build and result and result.get("ok") and not cancelled:
+            if not rom.get("found"):
+                result["warnings"] = list(result.get("warnings") or []) + [
+                    "make succeeded but no .gba was found in the checkout"]
+            else:
+                self._publish_rom(ctx, rom, project)
 
         duration_ms = int((time.time() - start) * 1000)
 
+        final = result or {"ok": False, "returncode": 1, "stdout": "",
+                           "stderr": stop_reason, "errors": [], "warnings": [],
+                           "duration_ms": 0}
         check = self.db.save_build_check(
             self.project_id,
-            (result or {}).get("ok", False),
-            (result or {}).get("returncode", 1),
-            (result or {}).get("stdout", ""),
-            (result or {}).get("stderr", ""),
-            (result or {}).get("errors") or [],
-            (result or {}).get("warnings") or [],
+            final.get("ok", False),
+            final.get("returncode", 1),
+            final.get("stdout", ""),
+            final.get("stderr", ""),
+            final.get("errors") or [],
+            final.get("warnings") or [],
             duration_ms,
             "smart-builder",
             fixes=ctx.fixes,
-            build_mode=mode,
+            build_mode="make",
             iterations=ctx.iteration,
         )
         check["errors"] = json.loads(check.get("errors_json") or "[]")
         check["warnings"] = json.loads(check.get("warnings_json") or "[]")
 
         outcome = {
-            "ok": bool((result or {}).get("ok")) and not cancelled,
-            "mode": mode,
+            "ok": bool(final.get("ok")) and not cancelled and can_build,
+            "mode": "make",
             "iterations": ctx.iteration,
             "fixes": ctx.fixes,
             "check": check,
@@ -1355,13 +1262,13 @@ class SmartBuilder:
             "stop_reason": stop_reason,
             "cancelled": cancelled,
             "duration_ms": duration_ms,
-            "errors": (result or {}).get("errors") or [],
-            "warnings": (result or {}).get("warnings") or [],
-            "stdout": (result or {}).get("stdout", ""),
-            "stderr": (result or {}).get("stderr", ""),
+            "errors": final.get("errors") or [],
+            "warnings": final.get("warnings") or [],
+            "stdout": final.get("stdout", ""),
+            "stderr": final.get("stderr", ""),
         }
         self._progress(100, "Cancelled" if cancelled else
-                       ("Done" if outcome["ok"] else "Stopped"))
+                       ("Done - ROM ready" if outcome["ok"] else "Stopped"))
         self.emit("done", **{k: v for k, v in outcome.items() if k != "check"})
         return outcome
 
@@ -1369,22 +1276,22 @@ class SmartBuilder:
 def run_smart_build(
     db: Database,
     project_id: str,
-    prefer_make: bool = True,
     max_iterations: int = 8,
-    make_timeout: int = 900,
+    make_timeout: int = 2400,
     jobs: Optional[int] = None,
     on_event: Optional[Callable[..., None]] = None,
     make_command: Optional[List[str]] = None,
     cancel: Optional["threading.Event"] = None,
+    require_toolchain: bool = True,
 ) -> Dict[str, Any]:
     """One-shot entry point used by the UI and tests."""
     return SmartBuilder(
         db, project_id,
-        prefer_make=prefer_make,
         max_iterations=max_iterations,
         make_timeout=make_timeout,
         jobs=jobs,
         on_event=on_event,
         make_command=make_command,
         cancel=cancel,
+        require_toolchain=require_toolchain,
     ).run()

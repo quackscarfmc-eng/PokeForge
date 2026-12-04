@@ -91,7 +91,7 @@ class SmartBuilderBase(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _make_project(self, with_checkout=True):
-        project = seed_demo_project(self.db, "Smart Test")
+        project = seed_demo_project(self.db, "Smart Test", bind=False)
         checkout = None
         if with_checkout:
             checkout = make_mini_checkout(os.path.join(self.tmp, "expansion"))
@@ -118,59 +118,58 @@ class SmartBuilderBase(unittest.TestCase):
         return [sys.executable, shim]
 
 
-class TestSimulatedMode(SmartBuilderBase):
-    def test_duplicate_ids_and_unknown_type_are_fixed(self):
-        pid, _ = self._make_project(with_checkout=False)
-        # inject two breakages the simulated check flags
-        rows = self.db.list_entities("species", pid)
-        self.assertGreaterEqual(len(rows), 2)
-        a, b = rows[0], rows[1]
-        self.db.update_entity("species", b["id"], {"species_id": a["species_id"]})
-        self.db.update_entity("species", a["id"], {"types": ["TYPE_PLASMA"]})
+class TestPreflight(unittest.TestCase):
+    """The smart build NEVER simulates: a missing checkout or toolchain is
+    a hard stop with actionable guidance, not a fallback."""
 
-        result = smart_builder.run_smart_build(self.db, pid, prefer_make=False)
-        self.assertTrue(result["ok"], "simulated build should pass after fixes")
-        self.assertEqual(result["mode"], "simulated")
-        fixers = [f["fixer"] for f in result["fixes"]]
-        self.assertIn("sim-duplicate-id", fixers)
-        self.assertIn("sim-unknown-type", fixers)
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pokeforge-pre-")
+        self.db = Database(os.path.join(self.tmp, "t.db"))
 
-        # database is actually repaired
-        ids = [r["species_id"] for r in self.db.list_entities("species", pid)]
-        self.assertEqual(len(ids), len(set(ids)), "species ids must be unique")
-        for r in self.db.list_entities("species", pid):
-            self.assertNotIn("TYPE_PLASMA", r["types"])
+    def tearDown(self):
+        self.db.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
-        # the audit trail persisted
-        checks = self.db.list_build_checks(pid)
+    def test_no_checkout_stops_with_guidance(self):
+        p = seed_demo_project(self.db, "NoBase", bind=False)
+        result = smart_builder.run_smart_build(self.db, p["id"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["mode"], "make")
+        self.assertEqual(result["iterations"], 0, "no make pass must run")
+        self.assertIn("Pre-flight failed", result["stop_reason"])
+        checkout_fix = [f for f in result["fixes"] if f["fixer"] == "checkout"]
+        self.assertEqual(len(checkout_fix), 1)
+        self.assertTrue(checkout_fix[0]["guidance"])
+        # the stop is recorded in the audit trail as a failed build
+        checks = self.db.list_build_checks(p["id"])
         self.assertEqual(checks[0]["triggered_by"], "smart-builder")
-        self.assertEqual(checks[0]["build_mode"], "simulated")
-        self.assertGreaterEqual(len(checks[0]["fixes"]), 2)
+        self.assertFalse(checks[0]["ok"])
 
-    def test_pending_plan_is_applied(self):
-        pid, _ = self._make_project(with_checkout=False)
-        # build + persist a plan for one species without applying it
-        row = self.db.list_entities("species", pid)[0]
-        data = row_to_camel("species", row)
-        data["learnsetMoves"] = row.get("learnset_moves") or []
-        data["evolutions"] = row.get("evolutions") or []
-        plan, _ = apply_engine.build_plan(self.db, pid, "update", "species",
-                                          row["id"], data=data)
-        plan_id = self.db.save_plan(pid, plan)  # saved with status 'validated'
-        self.assertEqual(self.db.get_plan(plan_id)["status"], "validated")
+    def test_toolchain_missing_stops_with_guidance(self):
+        p = seed_demo_project(self.db, "NoToolchain", bind=False)
+        checkout = make_mini_checkout(os.path.join(self.tmp, "expansion"))
+        self.db.update_project(p["id"], {"base_path": checkout})
+        locate = smart_builder._locate_devkitarm
+        smart_builder._locate_devkitarm = lambda: None
+        try:
+            result = smart_builder.run_smart_build(self.db, p["id"])
+        finally:
+            smart_builder._locate_devkitarm = locate
+        # no devkitARM -> a real ROM cannot be compiled -> hard stop (NEVER
+        # a simulated fallback)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["mode"], "make")
+        self.assertEqual(result["iterations"], 0)
+        toolchain_fix = [f for f in result["fixes"] if f["fixer"] == "toolchain"]
+        self.assertEqual(len(toolchain_fix), 1)
+        self.assertIn("devkitPro", toolchain_fix[0]["guidance"])
 
-        result = smart_builder.run_smart_build(self.db, pid, prefer_make=False)
-        fixers = [f["fixer"] for f in result["fixes"]]
-        self.assertIn("sim-pending-plan", fixers)
-        plan_row = self.db.get_plan(plan_id)
-        self.assertEqual(plan_row["status"], "applied")
-
-    def test_clean_project_needs_no_fixes(self):
-        pid, _ = self._make_project(with_checkout=False)
-        result = smart_builder.run_smart_build(self.db, pid, prefer_make=False)
-        self.assertTrue(result["ok"])
-        self.assertEqual([f for f in result["fixes"] if f["changed"]], [])
-        self.assertEqual(result["iterations"], 1)
+    def test_invalid_checkout_path_stops_with_guidance(self):
+        p = seed_demo_project(self.db, "BadPath", bind=False)
+        self.db.update_project(p["id"], {"base_path": os.path.join(self.tmp, "nope")})
+        result = smart_builder.run_smart_build(self.db, p["id"])
+        self.assertFalse(result["ok"])
+        self.assertTrue(any(f["fixer"] == "checkout" for f in result["fixes"]))
 
 
 class TestMakeModeFake(SmartBuilderBase):
@@ -212,7 +211,7 @@ class TestMakeModeFake(SmartBuilderBase):
             events.append((event, data))
 
         result = smart_builder.run_smart_build(
-            self.db, pid, prefer_make=True,
+            self.db, pid,
             make_command=self._bind_fake_make(checkout),
             on_event=on_event)
 
@@ -268,7 +267,7 @@ class TestMakeModeFake(SmartBuilderBase):
             f.write(text.replace(end_marker + "\n", ""))
 
         result = smart_builder.run_smart_build(
-            self.db, pid, prefer_make=True,
+            self.db, pid,
             make_command=self._bind_fake_make(checkout))
         # note: the healthy checkout still fails the fake make stages if
         # SPECIES_BULBASAUR was renamed - it was not, so after preflight the
@@ -298,27 +297,28 @@ class TestMakeModeFake(SmartBuilderBase):
                 " 12345 bytes\\n\")\n"
                 "sys.exit(1)\n")
         result = smart_builder.run_smart_build(
-            self.db, pid, prefer_make=True,
+            self.db, pid,
             make_command=[sys.executable, overflow_make])
         self.assertFalse(result["ok"])
         self.assertTrue(result["stop_reason"])
         guidance = [f for f in result["fixes"] if f.get("guidance")]
         self.assertTrue(any("ROM" in f["title"] for f in guidance))
 
-    def test_toolchain_missing_falls_back_to_simulated(self):
+    def test_toolchain_missing_stops_the_build(self):
         pid, checkout = self._make_project(with_checkout=True)
         apply_engine.resync_all_files(self.db, pid)
         locate = smart_builder._locate_devkitarm
         smart_builder._locate_devkitarm = lambda: None
         try:
             result = smart_builder.run_smart_build(
-                self.db, pid, prefer_make=True,
+                self.db, pid,
                 make_command=self._bind_fake_make(checkout))
         finally:
             smart_builder._locate_devkitarm = locate
-        # no devkitARM on PATH -> falls back to simulated mode and still
-        # runs its DB-level fixers
-        self.assertEqual(result["mode"], "simulated")
+        # no devkitARM on PATH -> the build STOPS with guidance; it never
+        # falls back to a simulation
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["iterations"], 0)
         self.assertTrue(any(f["fixer"] == "toolchain" for f in result["fixes"]))
 
 
@@ -388,10 +388,11 @@ class TestThreadingAndLiveProgress(SmartBuilderBase):
     def test_database_created_on_main_thread_works_on_worker(self):
         """The exact user-reported bug: the app opens its Database on the UI
         thread; the smart build worker then uses it -> must not raise."""
-        pid, _ = self._make_project(with_checkout=False)
+        pid, _ = self._make_project(with_checkout=True)
         rows = self.db.list_entities("species", pid)
         self.db.update_entity("species", rows[1]["id"],
                               {"species_id": rows[0]["species_id"]})
+        apply_engine.resync_all_files(self.db, pid)
 
         errors = []
         result = {}
@@ -399,7 +400,8 @@ class TestThreadingAndLiveProgress(SmartBuilderBase):
         def worker():
             try:
                 result["out"] = smart_builder.run_smart_build(
-                    self.db, pid, prefer_make=False)
+                    self.db, pid,
+                    make_command=self._bind_fake_make(None))
             except Exception as e:  # pragma: no cover - failure path
                 errors.append(e)
             finally:
@@ -411,12 +413,14 @@ class TestThreadingAndLiveProgress(SmartBuilderBase):
         self.assertFalse(t.is_alive(), "worker must finish")
         self.assertEqual(errors, [], "worker must not raise (thread bug)")
         self.assertTrue(result["out"]["ok"])
-        self.assertGreaterEqual(
-            len([f for f in result["out"]["fixes"] if f["changed"]]), 1)
+        # the audit trail was written from the worker thread
+        checks = self.db.list_build_checks(pid)
+        self.assertEqual(checks[0]["triggered_by"], "smart-builder")
+        self.assertEqual(checks[0]["build_mode"], "make")
 
     def test_concurrent_readers_and_writers(self):
         """Multiple threads using the same Database instance concurrently."""
-        pid = seed_demo_project(self.db, "Concurrent")["id"]
+        pid = seed_demo_project(self.db, "Concurrent", bind=False)["id"]
         errors = []
 
         def hammer(i):
@@ -501,7 +505,7 @@ class TestThreadingAndLiveProgress(SmartBuilderBase):
         t.start()
         try:
             result = smart_builder.run_smart_build(
-                self.db, pid, prefer_make=True, cancel=cancel,
+                self.db, pid, cancel=cancel,
                 make_command=[sys.executable, "-c",
                               "import time\n"
                               "print('CC src/pokemon.c', flush=True)\n"
@@ -526,7 +530,7 @@ class TestThreadingAndLiveProgress(SmartBuilderBase):
             events.append((event, data))
 
         result = smart_builder.run_smart_build(
-            self.db, pid, prefer_make=True, on_event=on_event,
+            self.db, pid, on_event=on_event,
             make_command=self._bind_fake_make(checkout))
         self.assertTrue(result["ok"])
         kinds = [e for e, _ in events]

@@ -6,8 +6,9 @@ A **native Python desktop application** — a full port of
 [pokeemerald-expansion](https://github.com/rh-hideout/pokeemerald-expansion).
 
 Everything runs locally: Tkinter GUI, SQLite storage, C/JSON code generation,
-real file patching of your expansion checkout, and `make` build checks.
-**Zero pip dependencies** — Python standard library only.
+real file patching of your expansion checkout, and smart builds that compile
+a real ROM with `make`. **Zero pip dependencies** — Python standard library
+only.
 
 ```
 ┌────────────┐   validate    ┌────────────┐   dry-run   ┌────────────┐
@@ -21,7 +22,9 @@ real file patching of your expansion checkout, and `make` build checks.
                                                     └───────┬──────┘
                                                             │ make
                                                     ┌───────▼──────┐
-                                                    │ Build check  │
+                                                    │ Smart build  │
+                                                    │ fix ⇄ make ⇒ │
+                                                    │   ROM (.gba) │
                                                     └──────────────┘
 ```
 
@@ -37,7 +40,8 @@ real file patching of your expansion checkout, and `make` build checks.
 | **Evolution Chains** | Browse and edit every evolution path |
 | **Comparer** | Side-by-side stat comparison with radar chart |
 | **Type Calculator** | Effectiveness vs any defense combo, includes custom types |
-| **Safety Center** | Backups, restore, real `make` build checks, smart build (auto-fix), plan history |
+| **Build & Safety** | Smart build (real `make` + auto-fix loop → playable ROM), backups, restore, plan history |
+| **Project Files** | Browse the whole expansion checkout in-app; PokeForge-patched files marked; open in OS file manager |
 | **Export Center** | C/JSON code bundles, data bundles, import from old web-app data |
 | **Settings** | Project metadata, next-ID allocation, checkout detection, danger zone |
 
@@ -63,9 +67,11 @@ real file patching of your expansion checkout, and `make` build checks.
 - **Starter-area distribution** — every custom Pokémon is added to the
   Route 101/102/103 wild tables and (up to three) to the starter bag, so new
   content is playable the moment you start the ROM (toggle in Settings).
-- **Real build checks** — runs `make -j$(nproc)` in your checkout (devkitARM
-  auto-detected at `/opt/devkitpro` or `~/dkroot/opt/devkitpro`) and parses
-  gcc errors; falls back to the simulated consistency check without one.
+- **Smart builds that produce ROMs** — a REAL `make -j$(nproc)` in your
+  checkout (devkitARM auto-detected at `/opt/devkitpro` or `~/dkroot/opt/devkitpro`),
+  an auto-fix loop that repairs what the build flags, and the resulting
+  `.gba` published next to the checkout. No checkout or toolchain means an
+  honest stop with guidance — never a simulated build.
 - **Ctrl+K command palette**, toasts, dark PokéForge-red theme.
 
 ## Requirements
@@ -128,9 +134,10 @@ web app can be imported via **Export Center -> Import**:
    - `src/data/wild_encounters.json`, `src/data/trainers.party`,
      `include/constants/opponents.h` — merged structurally
    - `src/starter_choose.c` — starter bag gets your first custom species
-4. Run a **build check** (`make`) — or better, a **smart build**, which
-   repairs what it flags (see below). If anything goes wrong you can still
-   restore the backup — database content *and* patched files are reverted.
+4. Press **Build ROM (smart build)** — a real make that auto-repairs what
+   it flags and produces the `.gba` (see below). If anything goes wrong you
+   can still restore the backup — database content *and* patched files are
+   reverted.
 
 Custom species reuse an existing mon's sprites (Mudkip by default, or any
   template like Staryu/Charmander) until you drop real art into
@@ -139,16 +146,17 @@ Custom species reuse an existing mon's sprites (Mudkip by default, or any
 
 A full end-to-end example lives in `scripts/build_demo.py`: it seeds the
 "Axolote Demo Hack" project, binds a real checkout, applies everything and
-builds a playable `pokeemerald.gba`.
+builds a playable `Axolote Demo Hack.gba` through the smart builder.
 
-## Smart build — the build check that fixes what it flags
+## The smart build — building means fixing
 
-The plain build check reports problems and stops. The **smart build**
-(Safety Center → *Smart build (auto-fix)*, or `Ctrl+K` → *Smart build*)
-turns that into an active repair loop:
+There is no separate "build check" anymore: **every build is a smart
+build** (Build & Safety → *Build ROM (smart build)*, or `Ctrl+K` →
+*Build ROM (smart build)*). It is an active repair loop that always runs
+a REAL `make` and ends with a playable ROM:
 
 ```
-preflight (toolchain / submodules / patch-marker / JSON sanity)
+preflight (checkout / toolchain / submodules / patch markers / JSON sanity)
    -> make -> parse diagnostics -> FIX -> make -> ... -> verify ROM
 ```
 
@@ -161,7 +169,8 @@ Fixers included today:
 
 | Flagged issue | Automatic repair |
 | --- | --- |
-| devkitARM not found / `DEVKITARM` unset | locate the toolchain (standard paths, `PATH`); fall back to the simulated check with install guidance |
+| devkitARM not found / `DEVKITARM` unset | hard stop with devkitPro install guidance — a real ROM cannot be compiled, and the smart build NEVER falls back to a simulation |
+| no expansion checkout bound | hard stop with guidance (bind in Settings / New project / pick the demo folder); the UI offers to bind one on the spot |
 | missing git submodule (`tools/…`) | `git submodule update --init --recursive` |
 | deleted/drifted generated file (`custom_pokeforge.h`) | regenerated from the project database |
 | `redefinition/redeclaration of enumerator 'X'` | rename the colliding constant (e.g. → `X_PF`) and propagate every reference (evolutions, trainer parties, encounters) |
@@ -169,21 +178,23 @@ Fixers included today:
 | `duplicate case value` | reassign duplicate numeric ids in the database |
 | repeated identical errors, nothing fixable | `make clean` once, full rebuild |
 | ROM overflow | honest stop with guidance (content is never deleted automatically) |
-| simulated check: duplicate ids, unknown type refs, unapplied plan, missing expansion version | fixed at the database level |
 | broken patch markers / invalid `wild_encounters.json` (preflight) | heal or strip the broken block, restore JSON from git, resync every patch from the database |
+| a fixer crashes | quarantined: recorded as a NOTED fix, the build continues (a fixer bug can never kill the run) |
 
 The loop stops after 8 iterations (configurable) or as soon as an iteration
-makes no progress; the remaining errors are reported with guidance.
+makes no progress; the remaining errors are reported with guidance. On
+success the linked `.gba` is **published next to the checkout** (e.g.
+`AxoloteDemoHack/Axolote Demo Hack.gba`) so the project folder always
+contains the playable game.
 
 ### Live build progress window
 
-Both the plain build check and the smart build open a **live progress
-window**: current phase, overall progress bar, elapsed time and a streaming
-console (`make`/gcc output as it happens, errors in red, applied fixes in
-green). **Cancel** terminates the whole make process tree mid-build and
-records the partial run in the audit trail; **Copy log** puts the console
-on the clipboard. The window never blocks the app - you can keep editing
-while a ROM builds.
+Every smart build opens a **live progress window**: current phase, overall
+progress bar, elapsed time and a streaming console (`make`/gcc output as it
+happens, errors in red, applied fixes in green). **Cancel** terminates the
+whole make process tree mid-build and records the partial run in the audit
+trail; **Copy log** puts the console on the clipboard. The window never
+blocks the app - you can keep editing while a ROM builds.
 
 ### Thread safety
 
@@ -195,10 +206,26 @@ that same thread` crash - and worker threads release their connection when
 they finish.
 
 Proven end to end against a real checkout:
-`scripts/smart_e2e.py` injects real breakages (a trainer party referencing a
+`scripts/e2e_inject.py` injects real breakages (a trainer party referencing a
 nonexistent species, an undeclared ability) into the Axolote Demo Hack and
 watches the smart builder repair them with the real devkitARM toolchain and
 relink a working 32 MB ROM in a single pass.
+
+## Project Files — the checkout in your file explorer
+
+The **Project Files** view browses the project's actual expansion checkout:
+
+* a lazy directory tree (huge folders like `build/` load on demand),
+* every file carrying a PokeForge patch is marked green (marker blocks
+  are highlighted in the preview),
+* text preview for source/JSON files, quick file-name search,
+* **Open in file manager** reveals the folder with the OS file explorer,
+  **Reveal** jumps to the selected file's folder.
+
+The demo project ships as exactly that: a real folder
+(`AxoloteDemoHack/`) containing the full pokeemerald-expansion checkout
+with every demo patch applied, plus the built `Axolote Demo Hack.gba` —
+browsable in its entirety, buildable with `make`, revertible with git.
 
 ## Tests
 
