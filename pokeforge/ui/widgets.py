@@ -122,17 +122,25 @@ class PageHeader(tk.Frame):
     def __init__(self, parent, title: str, description: str = "",
                  actions: Optional[List[tk.Widget]] = None):
         super().__init__(parent, bg=BG)
+        # pack the actions FIRST (classic pack rule: edges before the
+        # expanding centre) so wide action rows stay top-right instead of
+        # squeezing the title block
+        if actions:
+            bar = tk.Frame(self, bg=BG)
+            bar.pack(side="right", fill="y")
+            for a in actions:
+                # the action widgets are usually parented to the VIEW, not to
+                # this header - pack them INTO the header's bar explicitly
+                a.pack(in_=bar, side="left", padx=(6, 0), pady=(4, 0))
+                # and raise them above the header frame (later-created frames
+                # otherwise stack on top and occlude the buttons)
+                a.lift()
         left = tk.Frame(self, bg=BG)
         left.pack(side="left", fill="x", expand=True)
         tk.Label(left, text=title, bg=BG, fg=FG, font=("DejaVu Sans", 18, "bold")).pack(anchor="w")
         if description:
             tk.Label(left, text=description, bg=BG, fg=MUTED,
                      font=("DejaVu Sans", 9), wraplength=640, justify="left").pack(anchor="w", pady=(2, 0))
-        if actions:
-            bar = tk.Frame(self, bg=BG)
-            bar.pack(side="right")
-            for a in actions:
-                a.pack(side="left", padx=(6, 0))
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +214,10 @@ class Form(tk.Frame):
         return s
 
     def add_combo(self, label: str, value: tk.StringVar, values: List[str],
-                  width: int = 24) -> ttk.Combobox:
+                  width: int = 24, descriptions: Optional[Dict[str, str]] = None) -> ttk.Combobox:
+        """Combobox field. When `descriptions` maps constant -> description,
+        a hint label under the box shows the selected constant's description
+        (F1.4 effect catalog picker)."""
         cell = tk.Frame(self, bg=SURFACE)
         r, c = self._next_cell()
         cell.grid(row=r, column=c, sticky="ew", padx=10, pady=6)
@@ -214,6 +225,18 @@ class Form(tk.Frame):
         cb = ttk.Combobox(cell, textvariable=value, values=values, width=width,
                           state="readonly")
         cb.pack(anchor="w", fill="x")
+        if descriptions:
+            hint = tk.Label(cell, text="", bg=SURFACE, fg=MUTED,
+                            font=("DejaVu Sans", 8), wraplength=380,
+                            justify="left", anchor="w")
+
+            def refresh_hint(*_args):
+                desc = descriptions.get(value.get(), "")
+                hint.configure(text=desc[:220])
+
+            value.trace_add("write", refresh_hint)
+            refresh_hint()
+            hint.pack(anchor="w", fill="x")
         return cb
 
     def add_check(self, label: str, value: tk.BooleanVar) -> ttk.Checkbutton:

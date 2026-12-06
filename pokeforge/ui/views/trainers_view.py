@@ -7,11 +7,39 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any, Dict, List, Optional
 
-from ...constants import AI_FLAGS, NATURES, POKEBALLS, TRAINER_CLASSES
+from ...constants import AI_FLAGS, AI_PRESETS, NATURES, POKEBALLS, TRAINER_CLASSES
 from ...services import apply_engine
 from ..theme import BG, FG, MUTED, PRIMARY, SURFACE, SURFACE_2, BORDER
 from ..widgets import CodePreview, EditorDialog, Form, PlanViewer, PokeballIcon
 from .entity import EntityView
+
+
+def _attach_flag_tooltip(widget, text: str):
+    """Hover tooltip describing what an AI flag does (F2.6)."""
+    tip = {"win": None}
+
+    def show(_ev):
+        if tip["win"] is not None:
+            return
+        x = widget.winfo_rootx() + 10
+        y = widget.winfo_rooty() + widget.winfo_height() + 2
+        win = tk.Toplevel(widget)
+        win.overrideredirect(True)
+        win.geometry("+%d+%d" % (x, y))
+        tk.Label(win, text=text, bg="#241d2e", fg=FG, font=("DejaVu Sans", 8),
+                 padx=6, pady=3, wraplength=380, justify="left").pack()
+        tip["win"] = win
+
+    def hide(_ev):
+        if tip["win"] is not None:
+            try:
+                tip["win"].destroy()
+            except Exception:
+                pass
+            tip["win"] = None
+
+    widget.bind("<Enter>", show)
+    widget.bind("<Leave>", hide)
 
 
 class PartyMemberDialog(tk.Toplevel):
@@ -117,17 +145,41 @@ class TrainerEditor(EditorDialog):
         var_rematch = tk.StringVar(value=self.vars["rematch_defeat_text"])
         self.rematch_text = form.add_text("Rematch defeat text", var_rematch, height=2)
 
-        # AI flags
+        # AI flags (F2.6: validated presets + per-flag descriptions)
         tk.Label(self.body, text="AI flags", bg=BG, fg=FG,
                  font=("DejaVu Sans", 10, "bold")).pack(anchor="w", pady=(10, 2))
+        preset_row = tk.Frame(self.body, bg=BG)
+        preset_row.pack(anchor="w", pady=(0, 4))
+        tk.Label(preset_row, text="Preset:", bg=BG, fg=MUTED,
+                 font=("DejaVu Sans", 9)).pack(side="left")
+        self.ai_preset_var = tk.StringVar()
+        preset_combo = ttk.Combobox(
+            preset_row, textvariable=self.ai_preset_var, state="readonly",
+            width=18, values=[p["name"] for p in AI_PRESETS])
+        preset_combo.pack(side="left", padx=(4, 8))
+
+        def apply_preset(_event=None, combo=preset_combo):
+            name = combo.get()
+            for p in AI_PRESETS:
+                if p["name"] != name:
+                    continue
+                for var, constant in self.ai_vars:
+                    var.set(constant in p["flags"])
+                return
+        preset_combo.bind("<<ComboboxSelected>>", apply_preset)
+
+        tk.Label(preset_row,
+                 text="Hover a flag for what it does",
+                 bg=BG, fg=MUTED, font=("DejaVu Sans", 8)).pack(side="left")
         self.ai_vars = []
         grid = tk.Frame(self.body, bg=BG)
         grid.pack(anchor="w")
         for n, flag in enumerate(AI_FLAGS):
             var = tk.BooleanVar(value=flag["constant"] in self.vars["ai_flags"])
             self.ai_vars.append((var, flag["constant"]))
-            ttk.Checkbutton(grid, text=flag["name"], variable=var).grid(
-                row=n // 3, column=n % 3, sticky="w", padx=(0, 16), pady=2)
+            cb = ttk.Checkbutton(grid, text=flag["name"], variable=var)
+            cb.grid(row=n // 3, column=n % 3, sticky="w", padx=(0, 16), pady=2)
+            _attach_flag_tooltip(cb, flag["name"] + " - " + flag.get("description", ""))
 
         # items
         tk.Label(self.body, text="Items (one ITEM_* per line, max 4)", bg=BG, fg=FG,

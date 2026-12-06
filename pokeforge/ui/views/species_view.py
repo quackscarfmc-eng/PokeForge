@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+import tkinter.messagebox as tk_messagebox
 from tkinter import ttk
 from typing import Any, Dict, List, Optional
 
@@ -41,8 +42,28 @@ class SpeciesEditor(EditorDialog):
         self._tab_graphics(nb)
         self._tab_learnset(nb)
         self._tab_evolutions(nb)
+        self._tab_forms(nb)
 
     # ------------------------------------------------------------------ tabs
+
+    def _find_app(self):
+        """Walk up the widget tree to the PokeForgeApp (the editor is a
+        Toplevel and does not hold an app reference itself)."""
+        app = getattr(self, "_cached_app", None)
+        if app is not None:
+            return app
+        widget = getattr(self, "master", None)
+        seen = 0
+        while widget is not None and seen < 12:
+            if hasattr(widget, "current_project_id") and hasattr(widget, "db"):
+                self._cached_app = widget
+                return widget
+            if hasattr(widget, "app") and hasattr(widget.app, "db"):
+                self._cached_app = widget.app
+                return widget.app
+            widget = getattr(widget, "master", None)
+            seen += 1
+        return None
 
     def _tab_identity(self, nb):
         tab = tk.Frame(nb, bg=SURFACE)
@@ -216,7 +237,43 @@ class SpeciesEditor(EditorDialog):
         self.vars["noFlip"] = tk.BooleanVar(value=bool(i.get("noFlip")))
         form.add_combo("Front animation", self.vars["frontAnimId"], FRONT_ANIM_IDS)
         form.add_combo("Back animation", self.vars["backAnimId"], BACK_ANIM_IDS)
-        form.add_combo("Cry", self.vars["cryId"], CRY_IDS)
+        # F1.6 cry reference helper: picker lists the checkout's real cries
+        cry_values = list(CRY_IDS)
+        app = self._find_app()
+        base = None
+        if app is not None:
+            try:
+                base = (app.project or {}).get("base_path")
+            except Exception:
+                base = None
+        cry_warning = ""
+        if base:
+            try:
+                from ...services import cries as cries_svc
+                known = cries_svc.list_cries(base)
+                for c in known:
+                    if c not in cry_values:
+                        cry_values.append(c)
+                if self.vars["cryId"].get() and known \
+                        and self.vars["cryId"].get() not in known:
+                    cry_warning = ("Warning: %s is not defined by this checkout "
+                                   "- the build would fail. Pick a listed cry."
+                                   % self.vars["cryId"].get())
+            except Exception:
+                pass
+        form.add_combo("Cry", self.vars["cryId"], cry_values)
+
+        def _cry_hint(cell):
+            text = cry_warning or ("Validated against this checkout's cries.h"
+                                   if base else
+                                   "Bind a checkout to validate against its cries.h")
+            lbl = tk.Label(cell, text=text,
+                           bg=SURFACE, fg="#e6a23c" if cry_warning else MUTED,
+                           font=("DejaVu Sans", 8), wraplength=380,
+                           justify="left", anchor="w")
+            return lbl
+
+        form.add_widget("", _cry_hint)
         form.add_spin("Front pic width", self.vars["frontPicWidth"], 8, 256)
         form.add_spin("Front pic height", self.vars["frontPicHeight"], 8, 256)
         form.add_spin("Back pic width", self.vars["backPicWidth"], 8, 256)
@@ -268,6 +325,164 @@ class SpeciesEditor(EditorDialog):
         self.evo_tree.column("target", width=220, anchor="w")
         self.evo_tree.pack(fill="both", expand=True, padx=12, pady=(4, 12))
         self._refresh_evolutions()
+
+    def _tab_forms(self, nb):
+        """F1.3 form system: Mega / regional forms for this species."""
+        from ...services import forms as forms_svc
+        self._forms_svc = forms_svc
+        tab = tk.Frame(nb, bg=SURFACE)
+        nb.add(tab, text="Forms")
+        self._form_constant = self.initial.get("constantName") or ""
+        app = self._find_app()
+        self._forms_base_path = ""
+        if app is not None:
+            try:
+                self._forms_base_path = (app.project or {}).get("base_path") or ""
+            except Exception:
+                self._forms_base_path = ""
+        head = tk.Frame(tab, bg=SURFACE)
+        head.pack(fill="x", padx=12, pady=(12, 4))
+        tk.Label(head, text="Forms of %s" % (self._form_constant or "(save first)"),
+                 bg=SURFACE, fg=FG, font=("DejaVu Sans", 10, "bold")).pack(anchor="w")
+        tk.Label(head, text="A form is a real species entry plus marker-wrapped "
+                            "entries in form_species_tables.h / form_change_tables.h "
+                            "- Mega forms trigger through the chosen hold item.",
+                 bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 8),
+                 wraplength=640, justify="left").pack(anchor="w")
+
+        bar = tk.Frame(tab, bg=SURFACE)
+        bar.pack(fill="x", padx=12, pady=(6, 4))
+        ttk.Button(bar, text="+ Mega Evolution form", style="Primary.TButton",
+                   command=self._add_mega_form).pack(side="left")
+        ttk.Button(bar, text="+ Regional variant",
+                   command=self._add_regional_form).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Remove selected",
+                   command=self._remove_form).pack(side="left", padx=(6, 0))
+
+        self.forms_tree = ttk.Treeview(tab, columns=("constant", "template", "item"),
+                                       show="headings", height=8)
+        self.forms_tree.heading("constant", text="Form constant")
+        self.forms_tree.heading("template", text="Template")
+        self.forms_tree.heading("item", text="Trigger item")
+        self.forms_tree.column("constant", width=280, anchor="w")
+        self.forms_tree.column("template", width=140, anchor="w")
+        self.forms_tree.column("item", width=220, anchor="w")
+        self.forms_tree.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+        self._refresh_forms()
+
+    def _refresh_forms(self):
+        if not hasattr(self, "forms_tree"):
+            return
+        for iid in self.forms_tree.get_children(""):
+            self.forms_tree.delete(iid)
+        app = self._find_app()
+        pid = app.current_project_id if app is not None else None
+        if not pid or not self._form_constant:
+            return
+        for f in app.db.list_forms(pid, self._form_constant):
+            self.forms_tree.insert("", "end", iid=f["id"], values=(
+                f["constant"], f.get("template") or "", f.get("trigger_item") or ""))
+
+    def _form_dialog(self, template):
+        app = self._find_app()
+        if app is None or not app.current_project_id or not self._form_constant:
+            tk_messagebox.showinfo(
+                "Save first", "Save this species before adding forms to it.",
+                parent=self)
+            return
+        from ...services import forms as forms_svc
+        base_row = app.db.find_by_constant(
+            "species", self._form_constant, app.current_project_id)
+        win = tk.Toplevel(self)
+        win.title("New form - %s" % self._form_constant)
+        win.configure(bg=SURFACE)
+        win.transient(self)
+        win.grab_set()
+        wrap = tk.Frame(win, bg=SURFACE, padx=14, pady=12)
+        wrap.pack(fill="both", expand=True)
+        f = Form(wrap, columns=2)
+        f.pack(fill="x")
+        suggested = forms_svc.default_form_constant(
+            self._form_constant, template,
+            len(app.db.list_forms(app.current_project_id,
+                                  self._form_constant)))
+        v_constant = tk.StringVar(value=suggested)
+        v_name = tk.StringVar(value=(base_row or {}).get("species_name") or "Form")
+        v_item = tk.StringVar(value="")
+        f.add_entry("Form constant (SPECIES_*)", v_constant, mono=True)
+        f.add_entry("Form display name", v_name)
+        item_options = [""] + [
+            r["constant_name"] for r in app.db.list_entities(
+                "items", app.current_project_id)]
+        f.add_combo("Trigger item (mega stone)", v_item, item_options)
+        stats: Dict[str, tk.IntVar] = {}
+        for key, label in (("base_hp", "HP"), ("base_attack", "Attack"),
+                           ("base_defense", "Defense"), ("base_speed", "Speed"),
+                           ("base_sp_attack", "Sp. Attack"),
+                           ("base_sp_defense", "Sp. Defense")):
+            stats[key] = tk.IntVar(value=int((base_row or {}).get(key) or 50))
+            f.add_spin(label, stats[key], 1, 255)
+
+        status = tk.Label(wrap, text="", bg=SURFACE, fg=MUTED,
+                          font=("DejaVu Sans", 8))
+        status.pack(anchor="w")
+
+        def save():
+            app = self._find_app()
+            if app is None:
+                status.configure(text="App not reachable", fg=DANGER)
+                return
+            try:
+                form = forms_svc.add_form(
+                    app.db, app.current_project_id,
+                    self._form_constant,
+                    {"constant": v_constant.get().strip(),
+                     "species_name": v_name.get().strip(),
+                     "base_hp": stats["base_hp"].get(),
+                     "base_attack": stats["base_attack"].get(),
+                     "base_defense": stats["base_defense"].get(),
+                     "base_speed": stats["base_speed"].get(),
+                     "base_sp_attack": stats["base_sp_attack"].get(),
+                     "base_sp_defense": stats["base_sp_defense"].get()},
+                    template=template, trigger_item=v_item.get().strip())
+            except Exception as e:
+                status.configure(text=str(e), fg=DANGER)
+                return
+            if hasattr(app, "toast"):
+                app.toast("Form %s added - engine tables updated" % form["constant"],
+                          "success")
+            self._refresh_forms()
+            win.destroy()
+
+        row = tk.Frame(wrap, bg=SURFACE)
+        row.pack(fill="x", pady=(10, 0))
+        ttk.Button(row, text="Create form", style="Primary.TButton",
+                   command=save).pack(side="right")
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="right",
+                                                                 padx=(0, 6))
+
+    def _add_mega_form(self):
+        self._form_dialog("mega")
+
+    def _add_regional_form(self):
+        self._form_dialog("regional")
+
+    def _remove_form(self):
+        app = self._find_app()
+        if app is None or not app.current_project_id:
+            return
+        sel = self.forms_tree.selection()
+        if not sel:
+            return
+        from ...services import forms as forms_svc
+        forms_svc.delete_form(app.db, app.current_project_id, sel[0],
+                              base_path=self._forms_base_path)
+        self.app_toast(app, "Form removed - engine tables updated")
+        self._refresh_forms()
+
+    def app_toast(self, app, message):
+        if hasattr(app, "toast"):
+            app.toast(message, "success")
 
     # -------------------------------------------------------------- helpers
 

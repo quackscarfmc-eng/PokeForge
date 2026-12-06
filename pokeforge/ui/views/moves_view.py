@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 from tkinter import ttk
+from typing import Dict, List
 
 from ...constants import MOVE_CATEGORIES, MOVE_EFFECTS, MOVE_FLAGS, MOVE_TARGETS, POKEMON_TYPES
+from ...services import effects_catalog
 from ..theme import FG, PRIMARY, SURFACE
 from ..widgets import TypeBadge
 from .entity import EntityView, SimpleEditor
@@ -69,13 +71,35 @@ class MovesView(EntityView):
             "battleScript": row.get("battle_script") or "",
         }
 
+    def effect_catalog(self):
+        """F1.4 effect catalog: merge the checkout-parsed catalog (descriptions
+        included) with the static fallback list."""
+        descriptions: Dict[str, str] = {}
+        values: List[str] = [e["constant"] for e in MOVE_EFFECTS]
+        for e in MOVE_EFFECTS:
+            descriptions[e["constant"]] = e.get("name", "")
+        project_id = self.project_id()
+        base = (self.app.project or {}).get("base_path")
+        if base:
+            try:
+                if not self.app.db.list_effects(project_id, "move_effect"):
+                    effects_catalog.refresh_catalog(self.app.db, project_id, base)
+                for r in self.app.db.list_effects(project_id, "move_effect"):
+                    if r["constant"] not in descriptions:
+                        values.append(r["constant"])
+                    descriptions[r["constant"]] = r.get("description") or ""
+            except Exception:
+                pass
+        return values, descriptions
+
     def _fields(self):
+        effect_values, effect_descriptions = self.effect_catalog()
         return [
             {"key": "constantName", "label": "Constant (MOVE_*)", "kind": "entry", "mono": True},
             {"key": "name", "label": "Display name", "kind": "entry"},
             {"key": "moveId", "label": "Move ID", "kind": "spin", "from": 0, "to": 65535},
-            {"key": "effect", "label": "Effect", "kind": "combo",
-             "values": [e["constant"] for e in MOVE_EFFECTS]},
+            {"key": "effect", "label": "Effect (catalog)", "kind": "combo",
+             "values": effect_values, "descriptions": effect_descriptions},
             {"key": "type", "label": "Type", "kind": "combo", "values": self.known_types()},
             {"key": "category", "label": "Category", "kind": "combo",
              "values": [c["constant"] for c in MOVE_CATEGORIES]},

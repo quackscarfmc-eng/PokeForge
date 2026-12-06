@@ -14,9 +14,9 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 APP_NAME = "PokeForge"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # ---------------------------------------------------------------------------
 # Schema
@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS projects (
     description TEXT,
     base_path TEXT,
     expansion_version TEXT,
+    emulator_path TEXT,
+    last_build_ok INTEGER,
+    last_build_at TEXT,
+    last_build_duration_ms INTEGER,
     next_species_id INTEGER NOT NULL DEFAULT 1524,
     next_move_id INTEGER NOT NULL DEFAULT 920,
     next_type_id INTEGER NOT NULL DEFAULT 20,
@@ -96,6 +100,7 @@ CREATE TABLE IF NOT EXISTS species (
     back_pic_width INTEGER NOT NULL DEFAULT 64,
     back_pic_height INTEGER NOT NULL DEFAULT 64,
     cry_id TEXT NOT NULL DEFAULT 'CRY_BULBASAUR',
+    icon_pal_index INTEGER,
     sprite_front_data_url TEXT,
     flags TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
@@ -323,6 +328,113 @@ CREATE TABLE IF NOT EXISTS build_checks (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_buildchecks_project ON build_checks(project_id);
+
+-- Roadmap P0-P4 additions (schema v3) -------------------------------------
+
+-- F0.5 build journal: every streamed build event, for the log viewer
+CREATE TABLE IF NOT EXISTS build_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    check_id TEXT NOT NULL REFERENCES build_checks(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    stream TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_buildevents_check ON build_events(check_id);
+
+-- F1.4 effect catalog: parsed from the checkout's effect headers
+CREATE TABLE IF NOT EXISTS effects_cache (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    constant TEXT NOT NULL,
+    description TEXT,
+    source_file TEXT,
+    source_line INTEGER,
+    indexed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_effectscache ON effects_cache(project_id, kind);
+
+-- F1.3 form system (Mega Evolution / regional variants)
+CREATE TABLE IF NOT EXISTS forms (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    species_constant TEXT NOT NULL,
+    form_index INTEGER NOT NULL,
+    constant TEXT NOT NULL,
+    form_name TEXT,
+    stats_json TEXT NOT NULL DEFAULT '{}',
+    types_json TEXT NOT NULL DEFAULT '[]',
+    abilities_json TEXT NOT NULL DEFAULT '[]',
+    graphics_prefix TEXT,
+    template TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_forms_project ON forms(project_id);
+
+-- F1.1/F1.5 sprite + icon import tracking (overwrite safety)
+CREATE TABLE IF NOT EXISTS graphics_assets (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    entity_kind TEXT NOT NULL,
+    entity_constant TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    source_path TEXT,
+    palette_json TEXT,
+    checksum TEXT,
+    imported_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gfxassets ON graphics_assets(project_id, entity_constant);
+
+-- F2.1 config center: registry of include/config options + per-project values
+CREATE TABLE IF NOT EXISTS config_options (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    header TEXT NOT NULL,
+    name TEXT NOT NULL,
+    default_value TEXT,
+    description TEXT,
+    indexed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_configopts ON config_options(project_id, header);
+
+CREATE TABLE IF NOT EXISTS project_config_values (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    header TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_configvals ON project_config_values(project_id, header, name);
+
+-- F2.2 map index: parsed from data/maps/*/map.json
+CREATE TABLE IF NOT EXISTS map_index (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    map_label TEXT NOT NULL,
+    map_name TEXT,
+    section TEXT,
+    source_path TEXT,
+    indexed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mapindex ON map_index(project_id);
+
+-- F4.2 entity journal: every create/update/delete, reviewable + revertible
+CREATE TABLE IF NOT EXISTS entity_journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    entity TEXT NOT NULL,
+    entity_id TEXT,
+    entity_constant TEXT,
+    action TEXT NOT NULL,
+    fields_json TEXT NOT NULL DEFAULT '{}',
+    before_json TEXT,
+    summary TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_journal_project ON entity_journal(project_id);
 """
 
 # ---------------------------------------------------------------------------
@@ -376,6 +488,7 @@ SPECIES_CAMEL = {
     "back_pic_height": "backPicHeight",
     "cry_id": "cryId",
     "sprite_front_data_url": "spriteFrontDataUrl",
+    "icon_pal_index": "iconPalIndex",
     "flags": "flags",
 }
 
@@ -544,6 +657,7 @@ class Database:
         self._local = threading.local()
         self._registry: List[Tuple[int, sqlite3.Connection]] = []
         self._closed = False
+        self._journaling = False  # suppresses journaling during undo replay
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         # bootstrap the schema once, on the creating thread's connection
         conn = self._new_conn()
@@ -660,6 +774,25 @@ class Database:
                     "ALTER TABLE build_checks ADD COLUMN %s %s" % (col, decl)
                 )
                 self.conn.commit()
+        # roadmap P0-P4: project columns (emulator launcher F3.1, incremental
+        # build control F0.3) - additive, safe on every old database
+        for col, decl in (("emulator_path", "TEXT"),
+                          ("last_build_ok", "INTEGER"),
+                          ("last_build_at", "TEXT"),
+                          ("last_build_duration_ms", "INTEGER")):
+            if col not in cols:
+                self.conn.execute("ALTER TABLE projects ADD COLUMN %s %s" % (col, decl))
+        self.conn.commit()
+        # F1.1 sprite import: per-species icon palette index
+        sp_cols = {r["name"] for r in self._query("PRAGMA table_info(species)")}
+        if "icon_pal_index" not in sp_cols:
+            self.conn.execute("ALTER TABLE species ADD COLUMN icon_pal_index INTEGER")
+            self.conn.commit()
+        # schema v3 tables (build_events, effects_cache, forms, graphics_assets,
+        # config_options, project_config_values, map_index, entity_journal) are
+        # CREATE TABLE IF NOT EXISTS inside SCHEMA_SQL - re-run the script so a
+        # database created by schema v2 gains them in place
+        self.conn.executescript(SCHEMA_SQL)
 
     # -- low-level helpers --------------------------------------------------
 
@@ -716,6 +849,9 @@ class Database:
             "name", "description", "base_path", "expansion_version",
             "next_species_id", "next_move_id", "next_type_id", "next_ability_id",
             "next_item_id", "next_status_id", "starter_area_distribution",
+            # F3.1 emulator launcher + F0.3 build bookkeeping
+            "emulator_path", "last_build_ok", "last_build_at",
+            "last_build_duration_ms",
         }
         sets, params = [], []
         for k, v in fields.items():
@@ -837,10 +973,15 @@ class Database:
             for i, p in enumerate(data.get("party") or []):
                 self._insert_party_member(eid, p, i, ts)
         self.conn.commit()
-        return self.get_entity(entity, eid)
+        row = self.get_entity(entity, eid)
+        self._journal(project_id, entity, eid,
+                      (row or {}).get("constant_name"), "create", {},
+                      before=None, summary="created %s" % (row or {}).get("constant_name", entity))
+        return row
 
     def update_entity(self, entity: str, entity_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
         table = ENTITY_TABLES[entity]
+        before = self.get_entity(entity, entity_id) if not self._journaling else None
         data = self._encode_values(entity, data)
         skip = {"id", "project_id", "created_at", "updated_at",
                 "learnset_moves", "evolutions", "party"}
@@ -878,12 +1019,111 @@ class Database:
             for i, p in enumerate(data["party"]):
                 self._insert_party_member(entity_id, p, i, ts)
         self.conn.commit()
+        if before is not None:
+            changed = {k: v for k, v in data.items() if k not in
+                       ("id", "project_id", "created_at", "updated_at")}
+            before_fields = {k: before.get(k) for k in changed} if isinstance(before, dict) else {}
+            self._journal(before.get("project_id") if isinstance(before, dict) else None,
+                          entity, entity_id, (before or {}).get("constant_name"),
+                          "update", changed, before=before_fields,
+                          summary="updated %s (%s)" % ((before or {}).get("constant_name", entity),
+                                                        ", ".join(sorted(changed)) or "nested"))
         return self.get_entity(entity, entity_id)
 
     def delete_entity(self, entity: str, entity_id: str) -> None:
         table = ENTITY_TABLES[entity]
+        snapshot = None
+        if not self._journaling:
+            snapshot = self.get_entity(entity, entity_id)
         self.conn.execute("DELETE FROM %s WHERE id = ?" % table, (entity_id,))
         self.conn.commit()
+        if snapshot is not None:
+            self._journal(snapshot.get("project_id"), entity, entity_id,
+                          snapshot.get("constant_name"), "delete", {},
+                          before=snapshot,
+                          summary="deleted %s" % snapshot.get("constant_name", entity))
+
+    # -- entity journal (F4.2) ----------------------------------------------
+
+    def _journal(self, project_id, entity, entity_id, constant, action,
+                 fields, before=None, summary="") -> None:
+        """Record one entity operation for the reviewable journal. Recursion
+        guard: undo() replays through the same repository methods."""
+        if self._journaling or not project_id:
+            return
+        try:
+            self.conn.execute(
+                "INSERT INTO entity_journal(project_id, entity, entity_id,"
+                " entity_constant, action, fields_json, before_json, summary, created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (project_id, entity, entity_id, constant, action,
+                 json.dumps(fields or {}, default=str),
+                 json.dumps(before, default=str) if before is not None else None,
+                 summary, now_iso()),
+            )
+            # cap the journal so huge projects / smart-build runs cannot grow it
+            self.conn.execute(
+                "DELETE FROM entity_journal WHERE id NOT IN"
+                " (SELECT id FROM entity_journal ORDER BY id DESC LIMIT 500)")
+            self.conn.commit()
+        except sqlite3.Error:
+            pass
+
+    def list_journal(self, project_id: str, limit: int = 60) -> List[Dict[str, Any]]:
+        rows = self._query(
+            "SELECT * FROM entity_journal WHERE project_id = ?"
+            " ORDER BY id DESC LIMIT ?", (project_id, limit))
+        for r in rows:
+            try:
+                r["fields"] = json.loads(r.pop("fields_json") or "{}")
+            except ValueError:
+                r["fields"] = {}
+        return rows
+
+    def undo_last_journal(self, project_id: str) -> Optional[str]:
+        """Revert the most recent journalled entity operation. Returns a
+        human-readable summary, or None when the journal is empty."""
+        row = self._query_one(
+            "SELECT * FROM entity_journal WHERE project_id = ?"
+            " ORDER BY id DESC LIMIT 1", (project_id,))
+        if not row:
+            return None
+        self._journaling = True
+        try:
+            try:
+                before = json.loads(row["before_json"]) if row["before_json"] else None
+            except ValueError:
+                before = None
+            entity, eid = row["entity"], row["entity_id"]
+            if row["action"] == "create":
+                self.conn.execute("DELETE FROM %s WHERE id = ?"
+                                  % ENTITY_TABLES[entity], (eid,))
+                summary = "undid create of %s" % (row["entity_constant"] or entity)
+            elif row["action"] == "delete" and before:
+                data = dict(before)
+                data.pop("project_id", None)
+                data.pop("created_at", None)
+                data.pop("updated_at", None)
+                self.create_entity(entity, project_id, data)
+                summary = "restored %s" % (row["entity_constant"] or entity)
+            elif row["action"] == "update" and before:
+                try:
+                    fields = json.loads(row["fields_json"] or "{}")
+                except ValueError:
+                    fields = {}
+                revert = {k: v for k, v in (before or {}).items() if k in fields}
+                if revert:
+                    self.update_entity(entity, eid, revert)
+                summary = "reverted %s (%s)" % (row["entity_constant"] or entity,
+                                                 ", ".join(sorted(fields)) or "nested")
+            else:
+                summary = None
+            if summary:
+                self.conn.execute("DELETE FROM entity_journal WHERE id = ?", (row["id"],))
+            self.conn.commit()
+            return summary
+        finally:
+            self._journaling = False
 
     def _encode_values(self, entity: str, data: Dict[str, Any]) -> Dict[str, Any]:
         """Defensively JSON-encode list/dict values in JSON columns and coerce
@@ -1175,3 +1415,213 @@ class Database:
             r["iterations"] = r.pop("iterations") or 0
             r["ok"] = bool(r["ok"])
         return rows
+
+    # -- build events (F0.5 build journal) ------------------------------------
+
+    def add_build_event(self, check_id: str, seq: int, stream: str,
+                        message: str) -> None:
+        self.conn.execute(
+            "INSERT INTO build_events(check_id, seq, stream, message, created_at)"
+            " VALUES(?,?,?,?,?)",
+            (check_id, seq, stream, message or "", now_iso()),
+        )
+        self.conn.commit()
+
+    def list_build_events(self, check_id: str) -> List[Dict[str, Any]]:
+        return self._query(
+            "SELECT * FROM build_events WHERE check_id = ? ORDER BY seq",
+            (check_id,),
+        )
+
+    # -- effects catalog (F1.4) ------------------------------------------------
+
+    def replace_effects(self, project_id: str, kind: str,
+                        rows: List[Dict[str, Any]]) -> int:
+        """Re-index one catalog kind (moves/abilities/items hold-effects)."""
+        self.conn.execute("DELETE FROM effects_cache WHERE project_id = ? AND kind = ?",
+                          (project_id, kind))
+        ts = now_iso()
+        for r in rows:
+            self.conn.execute(
+                "INSERT INTO effects_cache(project_id, kind, constant, description,"
+                " source_file, source_line, indexed_at) VALUES(?,?,?,?,?,?,?)",
+                (project_id, kind, r["constant"], r.get("description"),
+                 r.get("source_file"), r.get("source_line"), ts),
+            )
+        self.conn.commit()
+        return len(rows)
+
+    def list_effects(self, project_id: str, kind: str) -> List[Dict[str, Any]]:
+        return self._query(
+            "SELECT * FROM effects_cache WHERE project_id = ? AND kind = ?"
+            " ORDER BY constant", (project_id, kind))
+
+    def effect_known(self, project_id: str, kind: str, constant: str) -> bool:
+        return self._query_one(
+            "SELECT id FROM effects_cache WHERE project_id = ? AND kind = ?"
+            " AND constant = ? LIMIT 1", (project_id, kind, constant)) is not None
+
+    # -- forms (F1.3) ----------------------------------------------------------
+
+    def list_forms(self, project_id: str,
+                   species_constant: Optional[str] = None) -> List[Dict[str, Any]]:
+        if species_constant:
+            return self._query(
+                "SELECT * FROM forms WHERE project_id = ? AND species_constant = ?"
+                " ORDER BY form_index", (project_id, species_constant))
+        return self._query(
+            "SELECT * FROM forms WHERE project_id = ? ORDER BY species_constant,"
+            " form_index", (project_id,))
+
+    def get_form(self, form_id: str) -> Optional[Dict[str, Any]]:
+        return self._query_one("SELECT * FROM forms WHERE id = ?", (form_id,))
+
+    def create_form(self, project_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        fid = data.get("id") or new_id()
+        ts = now_iso()
+        self.conn.execute(
+            "INSERT INTO forms(id, project_id, species_constant, form_index,"
+            " constant, form_name, stats_json, types_json, abilities_json,"
+            " graphics_prefix, template, created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (fid, project_id, data["species_constant"], int(data.get("form_index", 1)),
+             data["constant"], data.get("form_name"),
+             json.dumps(data.get("stats") or {}), json.dumps(data.get("types") or []),
+             json.dumps(data.get("abilities") or []), data.get("graphics_prefix"),
+             data.get("template"), ts, ts),
+        )
+        self.conn.commit()
+        return self.get_form(fid)
+
+    def update_form(self, form_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        row = self.get_form(form_id)
+        if not row:
+            raise KeyError("form not found")
+        sets, params = ["updated_at = ?"], [now_iso()]
+        mapping = {"species_constant": "species_constant", "form_index": "form_index",
+                   "constant": "constant", "form_name": "form_name",
+                   "graphics_prefix": "graphics_prefix", "template": "template"}
+        for key, col in mapping.items():
+            if key in data:
+                sets.append("%s = ?" % col)
+                params.append(data[key])
+        for key, col in (("stats", "stats_json"), ("types", "types_json"),
+                         ("abilities", "abilities_json")):
+            if key in data:
+                sets.append("%s = ?" % col)
+                params.append(json.dumps(data[key]))
+        params.append(form_id)
+        self.conn.execute("UPDATE forms SET %s WHERE id = ?" % ", ".join(sets), params)
+        self.conn.commit()
+        return self.get_form(form_id)
+
+    def delete_form(self, form_id: str) -> None:
+        self.conn.execute("DELETE FROM forms WHERE id = ?", (form_id,))
+        self.conn.commit()
+
+    def find_form_by_constant(self, project_id: str, constant: str) -> Optional[Dict[str, Any]]:
+        return self._query_one(
+            "SELECT * FROM forms WHERE project_id = ? AND constant = ?",
+            (project_id, constant))
+
+    # -- graphics assets (F1.1/F1.5) --------------------------------------------
+
+    def record_graphics_asset(self, project_id: str, entity_kind: str,
+                              entity_constant: str, slot: str,
+                              source_path: str = "", palette=None,
+                              checksum: str = "") -> None:
+        self.conn.execute(
+            "DELETE FROM graphics_assets WHERE project_id = ? AND entity_kind = ?"
+            " AND entity_constant = ? AND slot = ?",
+            (project_id, entity_kind, entity_constant, slot))
+        self.conn.execute(
+            "INSERT INTO graphics_assets(id, project_id, entity_kind, entity_constant,"
+            " slot, source_path, palette_json, checksum, imported_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (new_id(), project_id, entity_kind, entity_constant, slot, source_path,
+             json.dumps(palette) if palette else None, checksum, now_iso()),
+        )
+        self.conn.commit()
+
+    def list_graphics_assets(self, project_id: str, entity_kind: str,
+                             entity_constant: str) -> List[Dict[str, Any]]:
+        rows = self._query(
+            "SELECT * FROM graphics_assets WHERE project_id = ? AND entity_kind = ?"
+            " AND entity_constant = ?", (project_id, entity_kind, entity_constant))
+        for r in rows:
+            try:
+                r["palette"] = json.loads(r.pop("palette_json") or "null")
+            except ValueError:
+                r["palette"] = None
+        return rows
+
+    # -- config center (F2.1) -----------------------------------------------------
+
+    def replace_config_options(self, project_id: str,
+                               rows: List[Dict[str, Any]]) -> int:
+        self.conn.execute("DELETE FROM config_options WHERE project_id = ?",
+                          (project_id,))
+        ts = now_iso()
+        for r in rows:
+            self.conn.execute(
+                "INSERT INTO config_options(project_id, header, name, default_value,"
+                " description, indexed_at) VALUES(?,?,?,?,?,?)",
+                (project_id, r["header"], r["name"], r.get("default_value"),
+                 r.get("description"), ts))
+        self.conn.commit()
+        return len(rows)
+
+    def list_config_options(self, project_id: str) -> List[Dict[str, Any]]:
+        return self._query(
+            "SELECT * FROM config_options WHERE project_id = ?"
+            " ORDER BY header, name", (project_id,))
+
+    def set_config_value(self, project_id: str, header: str, name: str,
+                         value: str) -> None:
+        self.conn.execute(
+            "DELETE FROM project_config_values WHERE project_id = ? AND header = ?"
+            " AND name = ?", (project_id, header, name))
+        self.conn.execute(
+            "INSERT INTO project_config_values(project_id, header, name, value,"
+            " updated_at) VALUES(?,?,?,?,?)",
+            (project_id, header, name, value, now_iso()))
+        self.conn.commit()
+
+    def list_config_values(self, project_id: str) -> List[Dict[str, Any]]:
+        return self._query(
+            "SELECT * FROM project_config_values WHERE project_id = ?"
+            " ORDER BY header, name", (project_id,))
+
+    def clear_config_values(self, project_id: str, header: Optional[str] = None) -> None:
+        if header:
+            self.conn.execute(
+                "DELETE FROM project_config_values WHERE project_id = ? AND header = ?",
+                (project_id, header))
+        else:
+            self.conn.execute(
+                "DELETE FROM project_config_values WHERE project_id = ?", (project_id,))
+        self.conn.commit()
+
+    # -- map index (F2.2) ---------------------------------------------------------
+
+    def replace_map_index(self, project_id: str, rows: List[Dict[str, Any]]) -> int:
+        self.conn.execute("DELETE FROM map_index WHERE project_id = ?", (project_id,))
+        ts = now_iso()
+        for r in rows:
+            self.conn.execute(
+                "INSERT INTO map_index(project_id, map_label, map_name, section,"
+                " source_path, indexed_at) VALUES(?,?,?,?,?,?)",
+                (project_id, r["map_label"], r.get("map_name"), r.get("section"),
+                 r.get("source_path"), ts))
+        self.conn.commit()
+        return len(rows)
+
+    def list_maps(self, project_id: str) -> List[Dict[str, Any]]:
+        return self._query(
+            "SELECT * FROM map_index WHERE project_id = ? ORDER BY map_label",
+            (project_id,))
+
+    def is_known_map(self, project_id: str, map_label: str) -> bool:
+        return self._query_one(
+            "SELECT id FROM map_index WHERE project_id = ? AND map_label = ? LIMIT 1",
+            (project_id, map_label)) is not None

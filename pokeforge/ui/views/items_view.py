@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import tkinter as tk
 from tkinter import ttk
+from typing import Dict, List
 
 from ...constants import HOLD_EFFECTS, ITEM_CATEGORIES, ITEM_EFFECTS, ITEM_POCKETS
+from ...services import effects_catalog
 from ..theme import MUTED, SURFACE
 from .entity import EntityView, SimpleEditor
 
@@ -52,7 +54,26 @@ class ItemsView(EntityView):
             "isTM": bool(row["is_tm"]), "tmMoveConstant": row.get("tm_move_constant") or "",
         }
 
+    def hold_effect_catalog(self):
+        """F1.4 hold-effect catalog from the checkout (F1.5 presets live in
+        the descriptions too)."""
+        descriptions: Dict[str, str] = {}
+        values: List[str] = list(HOLD_EFFECTS)
+        base = (self.app.project or {}).get("base_path")
+        if base:
+            try:
+                if not self.app.db.list_effects(self.project_id(), "hold_effect"):
+                    effects_catalog.refresh_catalog(self.app.db, self.project_id(), base)
+                for r in self.app.db.list_effects(self.project_id(), "hold_effect"):
+                    if r["constant"] not in values:
+                        values.append(r["constant"])
+                    descriptions[r["constant"]] = r.get("description") or ""
+            except Exception:
+                pass
+        return values, descriptions
+
     def _fields(self):
+        hold_values, hold_descriptions = self.hold_effect_catalog()
         return [
             {"key": "constantName", "label": "Constant (ITEM_*)", "kind": "entry", "mono": True},
             {"key": "name", "label": "Display name", "kind": "entry"},
@@ -61,7 +82,8 @@ class ItemsView(EntityView):
              "values": [p["constant"] for p in ITEM_POCKETS]},
             {"key": "price", "label": "Price", "kind": "spin", "from": 0, "to": 999999},
             {"key": "effect", "label": "Effect", "kind": "combo", "values": ITEM_EFFECTS},
-            {"key": "holdEffect", "label": "Hold effect", "kind": "combo", "values": HOLD_EFFECTS},
+            {"key": "holdEffect", "label": "Hold effect (catalog)", "kind": "combo",
+             "values": hold_values, "descriptions": hold_descriptions},
             {"key": "category", "label": "Category", "kind": "combo", "values": ITEM_CATEGORIES},
             {"key": "flingPower", "label": "Fling power", "kind": "spin", "from": 0, "to": 255},
             {"key": "importance", "label": "Importance", "kind": "spin", "from": 0, "to": 255},

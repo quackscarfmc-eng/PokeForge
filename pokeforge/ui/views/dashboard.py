@@ -289,10 +289,15 @@ class DashboardView(tk.Frame):
             return
         card = tk.Frame(self, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
         card.pack(fill="x", padx=24, pady=(10, 0))
-        tk.Label(card, text="Recent Activity", bg=SURFACE, fg=FG,
-                 font=("DejaVu Sans", 11, "bold")).pack(anchor="w", padx=14, pady=(10, 0))
-        tk.Label(card, text="Latest backups and smart builds", bg=SURFACE, fg=MUTED,
-                 font=("DejaVu Sans", 8)).pack(anchor="w", padx=14)
+        head = tk.Frame(card, bg=SURFACE)
+        head.pack(fill="x", padx=14, pady=(10, 0))
+        tk.Label(head, text="Recent Activity", bg=SURFACE, fg=FG,
+                 font=("DejaVu Sans", 11, "bold")).pack(side="left")
+        # F4.2 undo: revert the most recent journalled entity operation
+        ttk.Button(head, text="Undo last change",
+                   command=self.on_undo_last).pack(side="right")
+        tk.Label(card, text="Latest backups, smart builds and entity changes",
+                 bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 8)).pack(anchor="w", padx=14)
         list_box = tk.Frame(card, bg=SURFACE)
         list_box.pack(fill="x", padx=14, pady=(4, 12))
         backups = self.app.db.list_backups(self.app.current_project_id, limit=5)
@@ -301,7 +306,10 @@ class DashboardView(tk.Frame):
                    (("%s %s" % (b.get("entity_type"), b.get("entity_constant"))).strip()
                     if b.get("entity_type") else "Manual snapshot")) for b in backups] +
                  [("build", "Build passed" if c["ok"] else "Build failed", c["created_at"],
-                   "%d errors · %dms" % (len(c["errors"]), c["duration_ms"])) for c in checks])
+                   "%d errors · %dms" % (len(c["errors"]), c["duration_ms"])) for c in checks] +
+                 [("edit", j["summary"] or j["action"], j["created_at"],
+                   "%s %s" % (j["action"], j.get("entity_constant") or j["entity"]))
+                  for j in self.app.db.list_journal(self.app.current_project_id, limit=6)])
         items.sort(key=lambda x: x[2], reverse=True)
         items = items[:8]
         if not items:
@@ -311,7 +319,8 @@ class DashboardView(tk.Frame):
         for kind, label, when, detail in items:
             row = tk.Frame(list_box, bg=SURFACE_2)
             row.pack(fill="x", pady=2)
-            color = "#3b82f6" if kind == "backup" else (SUCCESS if "passed" in label else DANGER)
+            color = {"backup": "#3b82f6", "edit": "#8b5cf6"}.get(
+                kind, SUCCESS if "passed" in label else DANGER)
             dot = tk.Label(row, text="o", bg=SURFACE_2, fg=color, font=("DejaVu Sans", 10))
             dot.pack(side="left", padx=(8, 6))
             text = tk.Frame(row, bg=SURFACE_2)
@@ -322,3 +331,14 @@ class DashboardView(tk.Frame):
                      font=("DejaVu Sans", 7)).pack(anchor="w")
             tk.Label(row, text=when[:16].replace("T", " "), bg=SURFACE_2, fg=MUTED,
                      font=("DejaVu Sans", 7)).pack(side="right", padx=10)
+
+    def on_undo_last(self):
+        """F4.2: revert the most recent journalled entity operation."""
+        if not self.app.current_project_id:
+            return
+        summary = self.app.db.undo_last_journal(self.app.current_project_id)
+        if not summary:
+            self.app.toast("Nothing to undo", "info")
+            return
+        self.app.toast("%s" % summary, "success")
+        self.app.reload_view()

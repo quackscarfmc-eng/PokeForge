@@ -127,7 +127,12 @@ def resolve_gfx(s: Dict[str, Any]) -> Dict[str, Any]:
     """Resolve graphics values for a species dict (camelCase keys). When the
     species reuses a known template mon's front pic, the template's
     coordinates and palette indexes are inherited; anything the species sets
-    explicitly wins. Falls back to the default template otherwise."""
+    explicitly wins. Falls back to the default template otherwise.
+
+    F1.1 sprite import: when a species has its own imported art, the
+    frontPicSymbol/backPicSymbol/paletteSymbol/iconSymbol fields point at
+    the custom gMon* symbols (with matching widths/heights), and iconPalIndex
+    selects the imported icon palette appended to gMonIconPalettes."""
     tpl = None
     fp = _get(s, "frontPicSymbol")
     if fp:
@@ -157,6 +162,12 @@ def resolve_gfx(s: Dict[str, Any]) -> Dict[str, Any]:
     if _get(s, "backPicWidth") and _get(s, "backPicHeight"):
         out["back_w"] = int(_get(s, "backPicWidth"))
         out["back_h"] = int(_get(s, "backPicHeight"))
+    # F1.1: imported icon palette index appended to gMonIconPalettes
+    if _get(s, "iconPalIndex") is not None:
+        try:
+            out["icon_pal_index"] = int(_get(s, "iconPalIndex"))
+        except (TypeError, ValueError):
+            pass
     return out
 
 
@@ -217,6 +228,13 @@ def species_info_entry(s: Dict[str, Any], learnset: List[Dict[str, Any]],
     pascal = to_pascal_case(constant_name.replace("SPECIES_", ""))
     learnset_symbol = "s%sLevelUpLearnset" % pascal
 
+    # F1.3 form system: emit the table references when the species has forms
+    form_fields = ""
+    if _get(s, "formSpeciesIdTable"):
+        form_fields += "        .formSpeciesIdTable = %s,\n" % _get(s, "formSpeciesIdTable")
+    if _get(s, "formChangeTable"):
+        form_fields += "        .formChangeTable = %s,\n" % _get(s, "formChangeTable")
+
     return f"""    [{constant_name}] =
     {{
         .baseHP        = {_get(s, 'baseHP', 50)},
@@ -270,7 +288,7 @@ def species_info_entry(s: Dict[str, Any], learnset: List[Dict[str, Any]],
         .iconSprite = {gfx['icon']},
         .iconPalIndex = {gfx['icon_pal_index']},
         FOOTPRINT({gfx['footprint']})
-        .levelUpLearnset = {learnset_symbol},
+{form_fields}        .levelUpLearnset = {learnset_symbol},
         .teachableLearnset = sNoneTeachableLearnset,
         .eggMoveLearnset = sNoneEggMoveLearnset,
         .evolutions = {evo_str},

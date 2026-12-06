@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from typing import Any, Callable, Dict, List, Optional
@@ -30,6 +32,9 @@ VIEW_COMPARER = "comparer"
 VIEW_CALCULATOR = "calculator"
 VIEW_SAFETY = "safety"
 VIEW_FILES = "files"
+VIEW_SPRITES = "sprites"
+VIEW_CONFIG = "config"
+VIEW_GUIDE = "guide"
 VIEW_EXPORT = "export"
 VIEW_SETTINGS = "settings"
 
@@ -78,6 +83,9 @@ class PokeForgeApp(tk.Tk):
         from .views.calculator_view import CalculatorView
         from .views.safety_view import SafetyView
         from .views.files_view import FilesView
+        from .views.sprites_view import SpriteStudioView
+        from .views.config_view import ConfigView
+        from .views.guide_view import GuideView
         from .views.export_view import ExportView
         from .views.settings_view import SettingsView
         from .project_picker import ProjectPickerView
@@ -97,6 +105,9 @@ class PokeForgeApp(tk.Tk):
             VIEW_CALCULATOR: CalculatorView,
             VIEW_SAFETY: SafetyView,
             VIEW_FILES: FilesView,
+            VIEW_SPRITES: SpriteStudioView,
+            VIEW_CONFIG: ConfigView,
+            VIEW_GUIDE: GuideView,
             VIEW_EXPORT: ExportView,
             VIEW_SETTINGS: SettingsView,
             "project_picker": ProjectPickerView,
@@ -118,6 +129,9 @@ class PokeForgeApp(tk.Tk):
             {"id": VIEW_CALCULATOR, "label": "Type Calculator", "group": "Tools"},
             {"id": VIEW_SAFETY, "label": "Build & Safety", "group": "Tools"},
             {"id": VIEW_FILES, "label": "Project Files", "group": "Tools"},
+            {"id": VIEW_SPRITES, "label": "Sprite Studio", "group": "Content"},
+            {"id": VIEW_CONFIG, "label": "Config Center", "group": "Tools"},
+            {"id": VIEW_GUIDE, "label": "Guide", "group": "Overview"},
             {"id": VIEW_EXPORT, "label": "Export", "group": "Tools"},
             {"id": VIEW_SETTINGS, "label": "Settings", "group": "Tools"},
         ]
@@ -253,6 +267,16 @@ class PokeForgeApp(tk.Tk):
 
     def navigate(self, view_id: str):
         self.show_view(view_id)
+
+    # ------------------------------------------------------------------
+    # F0.1 error-to-source jump
+    # ------------------------------------------------------------------
+
+    def reveal_file_line(self, rel_path: str, line: int = 0):
+        """Open the Project Files viewer scrolled to a file (and line when
+        given) - used by clickable build diagnostics and fixer file links."""
+        self._reveal_target = (rel_path or "", int(line or 0))
+        self.show_view(VIEW_FILES)
 
     # ------------------------------------------------------------------
     # Project management
@@ -443,11 +467,58 @@ class PokeForgeApp(tk.Tk):
                          "handler": lambda: self.show_view(VIEW_SAFETY, run_smart=True)})
             cmds.append({"label": "Browse project files",
                          "handler": lambda: self.show_view(VIEW_FILES)})
+            cmds.append({"label": "Import sprites (Sprite Studio)",
+                         "handler": lambda: self.show_view(VIEW_SPRITES)})
+            cmds.append({"label": "Engine config (Config Center)",
+                         "handler": lambda: self.show_view(VIEW_CONFIG)})
+            cmds.append({"label": "Open the guide",
+                         "handler": lambda: self.show_view(VIEW_GUIDE)})
+            cmds.append({"label": "Play ROM",
+                         "handler": self._quick_play})
+            cmds.append({"label": "Rebuild demo bundle (one command)",
+                         "handler": self._quick_demo_refresh})
             cmds.append({"label": "Create backup",
                          "handler": self._quick_backup})
             cmds.append({"label": "Seed demo project",
                          "handler": self._quick_seed})
         return cmds
+
+    def _quick_play(self):
+        from ..services import emulator as emulator_svc
+        project = self.project
+        if not project:
+            return
+        rom = emulator_svc.latest_rom(project.get("base_path"))
+        if not rom:
+            self.toast("No ROM yet - run the smart build first", "info")
+            return
+        emulator_path = project.get("emulator_path") or emulator_svc.autodetect()
+        if not emulator_path:
+            self.toast("No GBA emulator found - set one in Settings", "warning")
+            return
+        result = emulator_svc.launch(emulator_path, rom)
+        if result.get("ok"):
+            self.toast("Launched %s" % os.path.basename(rom), "success")
+        else:
+            self.toast("Could not launch: %s" % result.get("error"), "error")
+
+    def _quick_demo_refresh(self):
+        """F3.5: one command rebuilds the Axolote demo bundle (patches, ROM,
+        db, patch file) through scripts/build_demo.py."""
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))), "scripts", "build_demo.py")
+        if not os.path.isfile(script):
+            self.toast("Demo build script not found", "error")
+            return
+        import subprocess
+        try:
+            subprocess.Popen(["python3", script],
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            self.toast("Demo rebuild started (patches + real make ROM)", "success")
+        except OSError as e:
+            self.toast("Could not start demo rebuild: %s" % e, "error")
 
     def _quick_backup(self):
         project = self.project

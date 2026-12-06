@@ -138,7 +138,28 @@ class NewProjectWizard(tk.Toplevel):
         tk.Label(container, text="Description (optional)", bg=BG, fg=MUTED,
                  font=("DejaVu Sans", 9, "bold")).pack(anchor="w")
         self.desc_var = tk.StringVar()
-        ttk.Entry(container, textvariable=self.desc_var, width=44).pack(anchor="w", pady=(2, 14))
+        ttk.Entry(container, textvariable=self.desc_var, width=44).pack(anchor="w", pady=(2, 10))
+
+        # F4.1 project template picker
+        from ..services.templates import TEMPLATES
+        tk.Label(container, text="Content template", bg=BG, fg=MUTED,
+                 font=("DejaVu Sans", 9, "bold")).pack(anchor="w")
+        self.template_var = tk.StringVar(value="Empty project")
+        template_row = tk.Frame(container, bg=BG)
+        template_row.pack(fill="x", pady=(2, 14))
+        self.template_combo = ttk.Combobox(
+            template_row, textvariable=self.template_var, state="readonly",
+            width=24, values=list(TEMPLATES.keys()))
+        self.template_combo.pack(side="left")
+        self.template_note = tk.Label(template_row, text="", bg=BG, fg=MUTED,
+                                      font=("DejaVu Sans", 8))
+        self.template_note.pack(side="left", padx=(10, 0))
+
+        def _template_note(*_args):
+            self.template_note.configure(
+                text=TEMPLATES.get(self.template_var.get(), {}).get("description", ""))
+        self.template_combo.bind("<<ComboboxSelected>>", _template_note)
+        _template_note()
 
         # --- mode selection ---
         self.mode = tk.StringVar(value="clone")
@@ -325,6 +346,17 @@ class NewProjectWizard(tk.Toplevel):
 
     def _finish(self, project):
         self.progress_bar.stop()
+        # F4.1: seed the selected content template
+        template = self.template_var.get() if hasattr(self, "template_var") else ""
+        if template and template != "Empty project":
+            try:
+                from ..services.templates import apply_template
+                result = apply_template(self.app.db, project["id"], template)
+                n = len(result.get("created") or [])
+                self.app.toast("Template '%s' applied (%d content item(s))"
+                               % (template, n), "success")
+            except Exception as e:
+                self.app.toast("Template failed: %s" % e, "error")
         self.destroy()
         self.app.set_project(project["id"])
         self.app.toast('Project "%s" created' % project["name"], "success")

@@ -8,6 +8,7 @@ from typing import Any, Dict
 
 from ...constants import ENCOUNTER_METHODS, WILD_MAP_BASE_LABELS
 from ...services import apply_engine
+from ...services import map_index as map_index_svc
 from ..theme import BG, FG, MUTED, PRIMARY, SURFACE
 from ..widgets import EditorDialog, Form, PlanViewer
 from .entity import EntityView, SimpleEditor
@@ -50,11 +51,31 @@ class EncountersView(EntityView):
             "%d-%d" % (row["min_level"], row["max_level"]), row["encounter_rate"],
         ]
 
+    def map_options(self):
+        """F2.2 map-aware encounters: real map labels parsed from the
+        checkout's data/maps, searchable via the combobox."""
+        options = []
+        base = (self.app.project or {}).get("base_path")
+        if base:
+            try:
+                if not self.app.db.list_maps(self.project_id()):
+                    map_index_svc.refresh_index(self.app.db, self.project_id(), base)
+                options = [m["map_label"] for m in self.app.db.list_maps(self.project_id())]
+            except Exception:
+                options = []
+        if not options:
+            options = sorted(WILD_MAP_BASE_LABELS.keys())
+        return options
+
     def make_editor(self, parent, row, data):
         initial = dict(data or row or {})
+        map_values = self.map_options()
+        current_map = initial.get("map_label")
+        if current_map and current_map not in map_values:
+            map_values = [current_map] + map_values  # keep unknown value visible
         fields = [
-            {"key": "map_label", "label": "Map", "kind": "combo",
-             "values": sorted(WILD_MAP_BASE_LABELS.keys())},
+            {"key": "map_label", "label": "Map (from data/maps)", "kind": "combo",
+             "values": map_values},
             {"key": "location", "label": "Location name", "kind": "entry"},
             {"key": "method", "label": "Method", "kind": "combo", "values": ENCOUNTER_METHODS},
             {"key": "species_constant", "label": "Species", "kind": "combo",

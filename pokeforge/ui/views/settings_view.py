@@ -86,6 +86,36 @@ class SettingsView(tk.Frame):
         self.path_status.pack(anchor="w", padx=14)
         self._check_path()
 
+        # F3.1 emulator launcher
+        emu_row = tk.Frame(general, bg=SURFACE)
+        emu_row.pack(fill="x", padx=14, pady=(4, 6))
+        tk.Label(emu_row, text="GBA emulator (for 'Play ROM' - autodetected when empty)",
+                 bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 9, "bold")).pack(anchor="w")
+        self.vars["emulator_path"] = tk.StringVar(value=project.get("emulator_path") or "")
+        emu_entry_row = tk.Frame(emu_row, bg=SURFACE)
+        emu_entry_row.pack(fill="x")
+        ttk.Entry(emu_entry_row, textvariable=self.vars["emulator_path"],
+                  width=64).pack(side="left", fill="x", expand=True)
+
+        def _browse_emulator():
+            picked = filedialog.askopenfilename(
+                parent=self, title="Choose your GBA emulator executable")
+            if picked:
+                self.vars["emulator_path"].set(picked)
+        ttk.Button(emu_entry_row, text="Browse...", command=_browse_emulator).pack(
+            side="left", padx=(6, 0))
+
+        def _autodetect_emulator():
+            from ...services import emulator as emulator_svc
+            found = emulator_svc.autodetect()
+            if found:
+                self.vars["emulator_path"].set(found)
+                self.app.toast("Detected %s" % found, "success")
+            else:
+                self.app.toast("No mGBA / VBA-M on PATH", "warning")
+        ttk.Button(emu_entry_row, text="Autodetect", command=_autodetect_emulator).pack(
+            side="left", padx=(6, 0))
+
         # starter-area distribution
         dist = tk.Frame(general, bg=SURFACE, highlightthickness=1,
                         highlightbackground=BORDER)
@@ -201,6 +231,7 @@ class SettingsView(tk.Frame):
                 "next_item_id": int(self.vars["next_item_id"].get()),
                 "next_status_id": int(self.vars["next_status_id"].get()),
                 "starter_area_distribution": 1 if self.dist_var.get() else 0,
+                "emulator_path": self.vars["emulator_path"].get().strip() or None,
             }
             self.app.db.update_project(self.app.current_project_id, fields)
             self.app.toast("Project updated", "success")

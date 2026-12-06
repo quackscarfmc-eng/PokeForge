@@ -217,13 +217,15 @@ class TestMakeModeFake(SmartBuilderBase):
 
         self.assertTrue(result["ok"], "smart build should repair everything")
         self.assertEqual(result["mode"], "make")
-        self.assertEqual(result["iterations"], 4,
-                         "missing file -> collision -> bad ability -> success")
+        # Fixer pack #1 (F0.4) repairs DB-level breakage pre-build (the
+        # data-repair phase also regenerates the deleted custom file), so the
+        # make loop only faces the checkout-level enum collision.
+        self.assertEqual(result["iterations"], 2,
+                         "enum collision pass -> success (data repairs pre-build)")
 
         fixers = [f["fixer"] for f in result["fixes"] if f["changed"]]
-        self.assertIn("missing-generated-file", fixers)
+        self.assertIn("data-repair", fixers)
         self.assertIn("enum-redefinition", fixers)
-        self.assertIn("undeclared-identifier", fixers)
 
         # the collision was resolved by renaming with a _PF suffix
         renamed = self.db.find_by_constant("species", "SPECIES_BULBASAUR_PF", pid)
@@ -244,14 +246,14 @@ class TestMakeModeFake(SmartBuilderBase):
         # events streamed for the UI
         kinds = [e for e, _ in events]
         self.assertIn("start", kinds)
-        self.assertEqual(kinds.count("build-start"), 4)
+        self.assertEqual(kinds.count("build-start"), 2)
         self.assertIn("done", kinds)
 
         # audit trail persisted with the fixes
         checks = self.db.list_build_checks(pid)
         self.assertEqual(checks[0]["build_mode"], "make")
-        self.assertEqual(checks[0]["iterations"], 4)
-        self.assertGreaterEqual(len(checks[0]["fixes"]), 3)
+        self.assertEqual(checks[0]["iterations"], 2)
+        self.assertGreaterEqual(len(checks[0]["fixes"]), 2)
 
     def test_marker_corruption_healed_in_preflight(self):
         pid, checkout = self._make_project(with_checkout=True)

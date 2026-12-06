@@ -1,6 +1,7 @@
 # PokéForge Desktop
 
-A **native Python desktop application** — a full port of the old
+A **native Python desktop application** — a full port of
+[quackscarfmc-eng/PokeForge](https://github.com/quackscarfmc-eng/PokeForge)
 (Next.js + Prisma web app) for creating custom Pokémon content in
 [pokeemerald-expansion](https://github.com/rh-hideout/pokeemerald-expansion).
 
@@ -72,6 +73,37 @@ only.
   `.gba` published next to the checkout. No checkout or toolchain means an
   honest stop with guidance — never a simulated build.
 - **Ctrl+K command palette**, toasts, dark PokéForge-red theme.
+
+## Roadmap features (P0-P4, v1.2)
+
+Implemented from the capability audit & feature roadmap:
+
+| Phase | Feature | Where |
+| --- | --- | --- |
+| P0 | **Error-to-source jump** — click any gcc diagnostic (or fixer file link) and Project Files opens at `file:line` with the region highlighted | Build & Safety → Details → Issues |
+| P0 | **Toolchain doctor** — detects DEVKITPRO/DEVKITARM, gcc/make versions, prints a guided per-distro install checklist, caches the report | Build & Safety status line + smart-build preflight |
+| P0 | **Incremental build control** — fingerprint of patched files + DB change counter; unchanged projects skip the compile (`up to date`); explicit *Rebuild (clean)*; per-project build durations | Smart build + Build & Safety |
+| P0 | **Fixer pack #1** — pre-build data repair: duplicate constant renumbering, duplicate-ID reassignment, out-of-range stats/PP/levels, empty-learnset guard, party size > 6 truncation, encounter-slot overflow (>12) relocation/drop, unknown-map relocation — every fix audited | Smart build preflight |
+| P0 | **Build journal** — every build event persisted to `build_events`, viewable in the build details' *Journal* tab, exportable to a `.log` file | Build & Safety → Details |
+| P1 | **Sprite import pipeline** — pure-stdlib PNG codec (decode/encode indexed PNG), transparency-aware 16-colour median-cut quantiser, JASC-PAL writer; art lands in `graphics/pokemon/<mon>/` and is registered via marker blocks in `src/data/graphics/pokemon.h` (INCGFX macros) + `gMonIconPalettes` in `src/graphics.c`; the species entry is repointed with real dimensions | `services/graphics.py` |
+| P1 | **Sprite Studio** — per-slot import (front/back/icon/footprint/overworld) with hard constraints, live preview, palette strip, engine-registered badges, precise rejection reasons | Sprite Studio view |
+| P1 | **Form system** — Mega Evolution / regional variants: each form is a real species entity; marker-wrapped tables land in `form_species_tables.h` + `form_change_tables.h`; the base entry gains `.formSpeciesIdTable` / `.formChangeTable`; Mega triggers via the chosen hold item | Pokémon editor → Forms tab |
+| P1 | **Effect catalog** — `battle_move_effects.h` (280 effects) + `hold_effects.h` parsed into `effects_cache`; searchable pickers with descriptions in the move & item editors | Moves / Items editors |
+| P1 | **Cry reference helper** — `cries.h` parsed; the species cry picker lists every real `CRY_*` and warns on unknown ones | Pokémon editor → Identity |
+| P2 | **Config Center** — all 27 `include/config/*.h` headers (2 000+ options) indexed with descriptions; searchable table, per-option editor, curated presets (QoL / modern battle / classic feel); overrides are marker-wrapped `#undef`/`#define` blocks that roll back cleanly | Config Center view |
+| P2 | **Map-aware encounters** — `data/maps/*/map.json` parsed into `map_index` (939 maps); encounter editor picks real labels and validates unknown ones | Encounters editor |
+| P2 | **Trainer AI preset picker** — per-flag descriptions + curated presets (Rookie → Champion) replace raw flag knowledge | Trainers editor |
+| P3 | **Emulator launcher** — mGBA/VBA-M autodetect, per-project emulator path in Settings, one-click *Play ROM* (top bar + Build & Safety + palette) | Everywhere |
+| P3 | **Demo refresh pipeline** — one command rebuilds the Axolote demo (patches + real-make ROM) | `scripts/build_demo.py`, palette command |
+| P4 | **Entity journal + undo** — every create/update/delete journalled; *Undo last change* on the dashboard reverts (create→delete, update→previous values, delete→restore) | Dashboard activity card |
+| P4 | **Diff viewer** — unified diff of any checkout file vs git HEAD with marker-aware highlighting | Project Files → Diff |
+| P4 | **Project templates** — Starter pack / Battle tower pack skeletons in the new-project wizard | New project wizard |
+| P4 | **In-app guide** — the safety loop, smart build, sprites, config and demo walkthrough | Guide view |
+
+New schema (v3, additive): `build_events`, `effects_cache`, `forms`,
+`graphics_assets`, `config_options`, `project_config_values`, `map_index`,
+`entity_journal`, plus `projects.emulator_path` / `last_build_*` and
+`species.icon_pal_index`. Old databases migrate in place on first launch.
 
 ## Requirements
 
@@ -261,6 +293,7 @@ tests/                      logic + GUI smoke tests
 
 ## Credits
 
+- Original web app: [quackscarfmc-eng/PokeForge](https://github.com/quackscarfmc-eng/PokeForge)
 - Target engine: [rh-hideout/pokeemerald-expansion](https://github.com/rh-hideout/pokeemerald-expansion)
 - This is a fan-made tool for Pokémon ROM hacking. Pokémon is a trademark of
   Nintendo / Creatures Inc. / GAME FREAK inc.

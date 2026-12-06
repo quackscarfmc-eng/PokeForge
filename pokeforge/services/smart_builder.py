@@ -36,6 +36,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import projects as project_mgr
 from . import apply_engine
+from . import toolchain as toolchain_doc
+from . import incremental
 from .build_check import (_run_make, _devkit_env, parse_gcc_issues, GCC_ERROR_RE)
 from ..constants import (BODY_COLORS, BUILTIN_ABILITIES, EGG_GROUPS, GROWTH_RATES,
                          MOVE_CATEGORIES, MOVE_TARGETS, POKEMON_TYPES)
@@ -543,6 +545,238 @@ def _sanitize_encounters(ctx: _Ctx) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# Fixer pack #1 (roadmap F0.4) — proactive preflight data repairs
+#
+# Each of these repairs a breakage class that WOULD fail the make. They run
+# in the preflight ("data repair") phase so most bad states never reach the
+# compiler at all, and they also stay wired into UndeclaredIdentifierFixer
+# (via _sanitize_all_entities) for anything that slips through.
+# ---------------------------------------------------------------------------
+
+MAX_TABLE_SLOTS = {"land_mons": 12, "water_mons": 12, "rock_smash_mons": 12,
+                   "fishing_mons": 10}
+
+
+def _checkout_map_labels(ctx: _Ctx) -> List[str]:
+    """Map labels that actually exist in the checkout (wild_encounters.json
+    entries first, then data/maps folders)."""
+    labels: List[str] = []
+    wej = os.path.join(ctx.base_path or "", "src/data/wild_encounters.json")
+    if os.path.isfile(wej):
+        try:
+            with open(wej, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for group in data.get("wild_encounter_groups") or []:
+                for entry in group.get("encounters") or []:
+                    label = entry.get("map")
+                    if label:
+                        labels.append(label)
+        except (ValueError, OSError):
+            pass
+    maps_dir = os.path.join(ctx.base_path or "", "data/maps")
+    if os.path.isdir(maps_dir):
+        for name in sorted(os.listdir(maps_dir)):
+            if os.path.isfile(os.path.join(maps_dir, name, "map.json")):
+                label = "MAP_" + name.upper()
+                if label not in labels:
+                    labels.append(label)
+    return labels
+
+
+def _fix_duplicate_constants(ctx: _Ctx) -> List[str]:
+    """Renumber duplicate constant_name values within the same project
+    (second SPECIES_XYZ becomes SPECIES_XYZ_PF, with reference propagation)."""
+    repairs: List[str] = []
+    for kind in ("species", "moves", "types", "abilities", "items", "statuses"):
+        seen: Dict[str, int] = {}
+        taken = set()
+        for row in ctx.db.list_entities(kind, ctx.project_id):
+            taken.add(row["constant_name"])
+        for row in ctx.db.list_entities(kind, ctx.project_id):
+            name = row["constant_name"]
+            seen[name] = seen.get(name, 0) + 1
+            if seen[name] > 1:
+                new = name + "_PF"
+                while new in taken:
+                    new += "X"
+                taken.add(new)
+                touched = _rename_constant(ctx, kind, name, new)
+                repairs.append("duplicate constant %s -> %s" % (name, new))
+                if touched:
+                    repairs.append("  references updated: %s" % ", ".join(touched))
+    return repairs
+
+
+def _fix_duplicate_ids(ctx: _Ctx) -> List[str]:
+    """Proactive duplicate-ID renumbering (prevents gcc 'duplicate case')."""
+    repairs: List[str] = []
+    id_cols = {"species": "species_id", "moves": "move_id", "types": "type_id",
+               "abilities": "ability_id", "items": "item_id",
+               "statuses": "status_id"}
+    for kind, col in id_cols.items():
+        rows = ctx.db.list_entities(kind, ctx.project_id)
+        seen: Dict[int, str] = {}
+        used = {r[col] for r in rows}
+        nxt = (max(used) + 1) if used else 1
+        for r in rows:
+            if r[col] in seen:
+                old = r[col]
+                while nxt in used:
+                    nxt += 1
+                ctx.db.update_entity(kind, r["id"], {col: nxt})
+                used.add(nxt)
+                repairs.append("%s %s: duplicate %s %d -> %d"
+                               % (kind, r["constant_name"], col, old, nxt))
+            else:
+                seen[r[col]] = r["constant_name"]
+    return repairs
+
+
+def _fix_learnset(ctx: _Ctx) -> List[str]:
+    """Clamp learnset levels to 1-100 and guarantee a non-empty learnset."""
+    repairs: List[str] = []
+    for row in ctx.db.list_entities("species", ctx.project_id):
+        learn = list(row.get("learnset_moves") or [])
+        changed = False
+        fixed: List[Dict[str, Any]] = []
+        for m in learn:
+            try:
+                lvl = int(m.get("level", 1))
+            except (TypeError, ValueError):
+                lvl = 1
+            if lvl < 1 or lvl > 100:
+                repairs.append("%s: learnset level %s -> %s"
+                               % (row["constant_name"], m.get("level"),
+                                  min(max(lvl, 1), 100)))
+                lvl = min(max(lvl, 1), 100)
+                changed = True
+            fixed.append({"level": lvl, "move_constant": m.get("move_constant")})
+        if not fixed:
+            fixed = [{"level": 1, "move_constant": "MOVE_TACKLE"}]
+            changed = True
+            repairs.append("%s: empty learnset -> [lvl 1 MOVE_TACKLE]"
+                           % row["constant_name"])
+        if changed:
+            ctx.db.update_entity("species", row["id"], {"learnset_moves": fixed})
+    return repairs
+
+
+def _fix_party_size(ctx: _Ctx) -> List[str]:
+    """Truncate trainer parties to the 6-Pokémon battle limit."""
+    repairs: List[str] = []
+    for trow in ctx.db.list_entities("trainers", ctx.project_id):
+        party = trow.get("party") or []
+        if len(party) > 6:
+            dropped = len(party) - 6
+            ctx.db.update_entity("trainers", trow["id"], {
+                "party": party[:6], "party_size": 6})
+            repairs.append("trainer %s: party %d -> 6 (%d dropped)"
+                           % (trow.get("trainer_name"), len(party), dropped))
+        elif trow.get("party_size") not in (len(party), None) and party:
+            ctx.db.update_entity("trainers", trow["id"],
+                                 {"party_size": len(party)})
+            repairs.append("trainer %s: party_size %s -> %d"
+                           % (trow.get("trainer_name"), trow.get("party_size"),
+                              len(party)))
+        # levels must sit in 1..100 for the party encoder
+        changed = False
+        for m in party:
+            try:
+                lvl = int(m.get("level", 50))
+            except (TypeError, ValueError):
+                lvl = 50
+            clamped = min(max(lvl, 1), 100)
+            if clamped != m.get("level"):
+                m["level"] = clamped
+                changed = True
+        if changed:
+            ctx.db.update_entity("trainers", trow["id"], {"party": party})
+            repairs.append("trainer %s: party level(s) clamped to 1-100"
+                           % trow.get("trainer_name"))
+    return repairs
+
+
+def _fix_encounter_overflow_and_maps(ctx: _Ctx) -> List[str]:
+    """GBA wild tables are exactly 12 slots (10 for fishing). Overflow rows
+    are relocated to another known map with free slots; encounters pointing
+    at maps that do not exist in the checkout move to the first known map."""
+    repairs: List[str] = []
+    known_maps = _checkout_map_labels(ctx)
+    if not known_maps:
+        return repairs
+    fallback_map = known_maps[0]
+    rows = ctx.db.list_entities("encounters", ctx.project_id)
+
+    # 1. unknown map relocation
+    for row in rows:
+        if row.get("map_label") not in known_maps:
+            ctx.db.update_entity("encounters", row["id"],
+                                 {"map_label": fallback_map})
+            repairs.append("encounter %s: unknown map %s -> %s"
+                           % (row.get("location") or row["id"],
+                              row.get("map_label"), fallback_map))
+
+    # 2. slot overflow per (map, method)
+    MAX_PER_METHOD = {"grass": 12, "water": 12, "rock_smash": 12,
+                      "fishing_old": 3, "fishing_good": 3, "fishing_super": 4}
+    groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for row in ctx.db.list_entities("encounters", ctx.project_id):
+        groups.setdefault((row["map_label"], row["method"]), []).append(row)
+    for (map_label, method), encs in groups.items():
+        cap = MAX_PER_METHOD.get(method, 12)
+        if len(encs) <= cap:
+            continue
+        overflow = encs[cap:]
+        # find a known map with space in the same method
+        moved = 0
+        for target in known_maps:
+            if target == map_label:
+                continue
+            occupancy = len([e for e in ctx.db.list_entities(
+                "encounters", ctx.project_id)
+                if e["map_label"] == target and e["method"] == method])
+            for row in list(overflow):
+                if occupancy >= cap:
+                    break
+                ctx.db.update_entity("encounters", row["id"],
+                                     {"map_label": target})
+                occupancy += 1
+                overflow.remove(row)
+                moved += 1
+        dropped = len(overflow)
+        for row in overflow:
+            ctx.db.delete_entity("encounters", row["id"])
+        detail = []
+        if moved:
+            detail.append("%d relocated" % moved)
+        if dropped:
+            detail.append("%d dropped" % dropped)
+        repairs.append("map %s/%s: %d rows exceed the %d-slot table (%s)"
+                       % (map_label, method, len(encs), cap,
+                          ", ".join(detail) or "no change"))
+    return repairs
+
+
+def _preflight_data_repair(ctx: _Ctx) -> None:
+    """Run every proactive fixer and record ONE audit entry when anything
+    was repaired (kept cheap: each fixer returns [] when healthy)."""
+    repairs: List[str] = []
+    repairs.extend(_fix_duplicate_constants(ctx))
+    repairs.extend(_fix_duplicate_ids(ctx))
+    repairs.extend(_sanitize_all_entities(ctx))
+    repairs.extend(_fix_learnset(ctx))
+    repairs.extend(_fix_party_size(ctx))
+    repairs.extend(_fix_encounter_overflow_and_maps(ctx))
+    if repairs:
+        if ctx.base_path:
+            apply_engine.resync_all_files(ctx.db, ctx.project_id)
+        ctx.record(_mkfix(
+            "data-repair", "Repaired %d project data issue(s)" % len(repairs),
+            "; ".join(repairs[:12]) + (" ..." if len(repairs) > 12 else ""),
+            changed=True))
+
+
+# ---------------------------------------------------------------------------
 # Constant renaming with reference propagation
 # ---------------------------------------------------------------------------
 
@@ -965,6 +1199,44 @@ def verify_rom(base_path: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _journal_message(event: str, data: Dict[str, Any]) -> str:
+    """Compact one-line rendering of a builder event for the journal."""
+    if event == "start":
+        return "Smart build started for %s" % data.get("project", "")
+    if event == "mode":
+        return "Build mode: real make (no simulation)"
+    if event == "note":
+        return str(data.get("text", ""))
+    if event == "stage":
+        return "[stage] %s" % data.get("label", "")
+    if event == "build-start":
+        return "Make pass %d started" % data.get("iteration", 1)
+    if event == "build-done":
+        return ("Make pass %d finished: %s (%d errors, %d warnings, %sms)"
+                % (data.get("iteration", 1),
+                   "OK" if data.get("ok") else "FAILED",
+                   data.get("errors", 0), data.get("warnings", 0),
+                   data.get("duration_ms", 0)))
+    if event == "fix-start":
+        return "Fixer running: %s" % data.get("fixer", "")
+    if event == "fix":
+        fix = data.get("fix") or {}
+        return "[%s] %s%s" % (
+            "FIXED" if fix.get("changed") else "NOTED",
+            fix.get("title", ""),
+            " - %s" % fix.get("detail", "") if fix.get("detail") else "")
+    if event == "done":
+        if data.get("cancelled"):
+            return "Build cancelled by user"
+        if data.get("ok"):
+            rom = data.get("rom") or {}
+            size = rom.get("size", 0)
+            return "Done: playable ROM produced (%.1f MB) after %d pass(es)" % (
+                size / 1048576.0, data.get("iterations", 0))
+        return "Stopped: %s" % (data.get("stop_reason") or "build failed")
+    return ""
+
+
 class SmartBuilder:
     """Diagnose -> fix -> rebuild loop that produces a real ROM.
 
@@ -983,6 +1255,7 @@ class SmartBuilder:
         make_command: Optional[List[str]] = None,
         cancel: Optional["threading.Event"] = None,
         require_toolchain: bool = True,
+        force_clean: bool = False,
     ):
         self.db = db
         self.project_id = project_id
@@ -993,11 +1266,26 @@ class SmartBuilder:
         self.cancel = cancel
         # tests drive a fake `make` without devkitARM installed
         self.require_toolchain = require_toolchain
+        # F0.3: "Rebuild (clean)" forces make clean + full rebuild, skipping
+        # the incremental up-to-date shortcut
+        self.force_clean = force_clean
+        # F0.5: every emitted event is buffered here and persisted into
+        # build_events once the final check row exists
+        self._journal: List[Tuple[str, str]] = []
         self._on_event = on_event or (lambda *a, **k: None)
 
     # -- events -------------------------------------------------------------
 
+    _JOURNAL_EVENTS = ("start", "mode", "note", "stage", "build-start",
+                       "build-done", "fix-start", "fix", "done")
+
     def emit(self, event: str, **data) -> None:
+        # F0.5 build journal: persist the meaningful events (not the raw
+        # make-output flood) as structured journal rows
+        if event in self._JOURNAL_EVENTS and len(self._journal) < 4000:
+            msg = _journal_message(event, data)
+            if msg:
+                self._journal.append((event, msg))
         try:
             self._on_event(event, **data)
         except Exception:
@@ -1026,20 +1314,43 @@ class SmartBuilder:
                          "pokeemerald-expansion, use an existing checkout, or "
                          "pick the extracted Axolote Demo Hack folder)."))
             return False
-        # 2. toolchain
+        # 2. toolchain doctor (F0.2): real diagnostics + guided checklist.
+        #    The smart build never simulates, so a missing toolchain stays a
+        #    hard stop - but now the stop tells the user exactly what to do.
+        #    The gate stays on _locate_devkitarm (tests stub it for fake
+        #    make runs); the doctor supplies the diagnostics and checklist.
         ctx.env = _devkit_env()
+        tc_report = toolchain_doc.detect()
+        toolchain_doc.save_report(self.db, tc_report)
         if self.require_toolchain and _locate_devkitarm() is None:
-            ctx.emit("note", text="devkitARM not found - a real ROM cannot be compiled")
+            ctx.emit("note", text="toolchain doctor: %s"
+                     % toolchain_doc.report_summary(tc_report))
+            for problem in tc_report.get("problems") or []:
+                ctx.emit("note", text="toolchain problem: %s" % problem)
             ctx.record(_mkfix(
                 "toolchain", "devkitARM not found",
-                "No arm-none-eabi toolchain was found on this machine, so the "
-                "ROM cannot be compiled.",
+                "; ".join(tc_report.get("problems") or
+                          ["No arm-none-eabi toolchain was found on this "
+                           "machine, so the ROM cannot be compiled."]),
                 changed=False,
-                guidance="Install devkitPro (devkitARM + gba-tools) from "
-                         "https://devkitpro.org (DEVKITPRO=/opt/devkitpro, "
-                         "DEVKITARM=$DEVKITPRO/devkitARM), then run the smart "
-                         "build again. The smart build never simulates."))
+                guidance="\n".join(tc_report.get("checklist") or
+                                   ["Install devkitPro (devkitARM + gba-tools) "
+                                    "from https://devkitpro.org and set "
+                                    "DEVKITPRO/DEVKITARM, then run the smart "
+                                    "build again. The smart build never "
+                                    "simulates."])))
             return False
+        if tc_report["ready"]:
+            ctx.env = tc_report["env"]
+        else:
+            bin_dir = _locate_devkitarm()
+            if bin_dir:
+                env = _devkit_env()
+                env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+                dkp = os.path.dirname(os.path.dirname(bin_dir))
+                env.setdefault("DEVKITPRO", dkp)
+                env.setdefault("DEVKITARM", os.path.dirname(bin_dir))
+                ctx.env = env
         # 3. submodules: init anything git reports as uninitialized
         if os.path.isdir(os.path.join(ctx.base_path, ".git")):
             try:
@@ -1095,6 +1406,12 @@ class SmartBuilder:
                         guidance="Restore src/data/wild_encounters.json "
                                  "manually (git checkout -- src/data/"
                                  "wild_encounters.json) and re-run."))
+        # 6. proactive data repair (fixer pack #1, F0.4): repair everything
+        #    that WOULD break the make before ever invoking the compiler
+        self._progress(4, "Repairing project data (pre-build checks)")
+        ctx.emit("note", text="pre-build data repair: duplicate constants/ids, "
+                              "learnsets, party sizes, encounter slots/maps")
+        _preflight_data_repair(ctx)
         return True
 
     # -- main loop -------------------------------------------------------------
@@ -1145,6 +1462,40 @@ class SmartBuilder:
         ctx = _Ctx(self.db, self.project_id, project, base_path, self.emit)
 
         self.emit("start", project=project.get("name", ""))
+
+        # F0.3 incremental control: nothing changed since the last successful
+        # build AND the ROM is still there -> report up-to-date in seconds
+        if not self.force_clean and \
+                incremental.is_up_to_date(self.db, self.project_id, base_path):
+            rom = verify_rom(base_path) if base_path else {"found": False}
+            self._progress(100, "Up to date")
+            self.emit("note", text="no data or checkout changes since the last "
+                                   "successful build - skipping the compile")
+            outcome = {
+                "ok": True, "mode": "make", "iterations": 0,
+                "fixes": [], "check": None, "rom": rom,
+                "stop_reason": "", "cancelled": False,
+                "duration_ms": int((time.time() - start) * 1000),
+                "errors": [], "warnings": [], "stdout": "",
+                "stderr": "", "up_to_date": True,
+            }
+            self.emit("done", ok=True, iterations=0, fixes=[], rom=rom,
+                      stop_reason="", cancelled=False,
+                      duration_ms=outcome["duration_ms"])
+            return outcome
+
+        # F0.3 "Rebuild (clean)": run make clean once, up front
+        if self.force_clean and base_path and os.path.isdir(base_path):
+            self._progress(3, "Cleaning build tree (make clean)")
+            self.emit("note", text="explicit clean rebuild requested - running make clean")
+            try:
+                subprocess.run(["make", "clean"], cwd=base_path,
+                               capture_output=True, text=True, timeout=600,
+                               env=ctx.env or _devkit_env())
+                ctx.clean_done = True
+            except (subprocess.TimeoutExpired, OSError) as e:
+                ctx.emit("note", text="make clean failed: %s" % e)
+
         self._progress(2, "Pre-flight checks")
         can_build = self._preflight(ctx)
         ctx.emit("mode", mode="make")
@@ -1252,6 +1603,24 @@ class SmartBuilder:
         check["errors"] = json.loads(check.get("errors_json") or "[]")
         check["warnings"] = json.loads(check.get("warnings_json") or "[]")
 
+        # F0.5: persist the buffered build journal under the check row
+        try:
+            for seq, (stream, message) in enumerate(self._journal):
+                self.db.add_build_event(check["id"], seq, stream, message)
+        except Exception:
+            pass  # journaling must never break the build outcome
+
+        # F0.3: record per-project build result/duration; on success store
+        # the fingerprint so the next build can be skipped when up to date
+        incremental.record_build(self.db, self.project_id, bool(final.get("ok")),
+                                 duration_ms)
+        if final.get("ok") and not cancelled:
+            incremental.store_fingerprint(self.db, self.project_id,
+                                          incremental.fingerprint(
+                                              self.db, self.project_id, base_path))
+        else:
+            incremental.clear_fingerprint(self.db, self.project_id)
+
         outcome = {
             "ok": bool(final.get("ok")) and not cancelled and can_build,
             "mode": "make",
@@ -1283,6 +1652,7 @@ def run_smart_build(
     make_command: Optional[List[str]] = None,
     cancel: Optional["threading.Event"] = None,
     require_toolchain: bool = True,
+    force_clean: bool = False,
 ) -> Dict[str, Any]:
     """One-shot entry point used by the UI and tests."""
     return SmartBuilder(
@@ -1294,4 +1664,5 @@ def run_smart_build(
         make_command=make_command,
         cancel=cancel,
         require_toolchain=require_toolchain,
+        force_clean=force_clean,
     ).run()

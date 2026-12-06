@@ -67,7 +67,7 @@ def main():
     views = [
         "dashboard", "species", "moves", "types", "abilities", "items", "statuses",
         "encounters", "trainers", "evolutions", "comparer", "calculator", "safety",
-        "files", "export", "settings",
+        "files", "sprites", "config", "guide", "export", "settings",
     ]
     for i, view in enumerate(views):
         try:

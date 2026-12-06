@@ -153,6 +153,8 @@ class FilesView(tk.Frame):
         btns.grid(row=0, column=0, sticky="ne", padx=10, pady=(8, 2))
         ttk.Button(btns, text="Copy path", width=10,
                    command=self.on_copy_path).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Diff", width=6,
+                   command=self.on_show_diff).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Reveal", width=8,
                    command=self.on_reveal).pack(side="left")
 
@@ -167,9 +169,20 @@ class FilesView(tk.Frame):
         pxsb.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         self.preview.tag_configure("marker", foreground=SUCCESS)
         self.preview.tag_configure("muted", foreground=MUTED)
+        self.preview.tag_configure("hotline", background="#3d2b12", foreground=WARNING)
 
         self._populate_root()
         self._populate_patched_summary()
+
+        # F0.1 error-to-source jump: the app may have asked us to open a
+        # specific file (and line) before this view was created
+        target = getattr(self.app, "_reveal_target", None)
+        if target:
+            self.app._reveal_target = None
+            rel, line = target
+            full = os.path.join(self.base_path, rel) if rel else ""
+            if full and os.path.isfile(full):
+                self.after(80, lambda: self.navigate_to(full, line))
 
     # ------------------------------------------------------------------ no base
 
@@ -297,6 +310,53 @@ class FilesView(tk.Frame):
                 "tree)" % len(patched)) if patched else \
                "No PokeForge patches found in this checkout yet"
         self.file_meta.configure(text=note)
+
+    # ------------------------------------------------------------------ F0.1 navigate
+
+    def navigate_to(self, path: str, line: int = 0) -> bool:
+        """Select `path` in the tree (expanding ancestors), load the preview
+        and highlight `line`. Returns True when the file was found."""
+        try:
+            rel = os.path.relpath(path, self.base_path)
+        except ValueError:
+            return False
+        parts = rel.split(os.sep)
+        iid = ""
+        for i, part in enumerate(parts):
+            child = None
+            for c in self.tree.get_children(iid):
+                if self.tree.item(c, "text") == part:
+                    child = c
+                    break
+            if child is None:
+                return False
+            iid = child
+            if i < len(parts) - 1:
+                self.tree.item(iid, open=True)
+                self._on_open_node()
+        self.tree.selection_set(iid)
+        self.tree.see(iid)
+        self.tree.focus(iid)
+        self._on_select()
+        if line and line > 0:
+            self.after(60, lambda: self._highlight_line(line))
+        return True
+
+    def _highlight_line(self, line: int):
+        """Scroll the preview to `line` and highlight the offending region."""
+        self.preview.tag_remove("hotline", "1.0", "end")
+        try:
+            last = int(self.preview.index("end-1c").split(".")[0])
+        except (ValueError, AttributeError):
+            return
+        if line > last:
+            return
+        start = "%d.0" % line
+        end = "%d.end" % line
+        self.preview.tag_add("hotline", start, end)
+        self.preview.mark_set("insert", start)
+        self.preview.see(start)
+        self.file_meta.configure(text=self.file_meta.cget("text") + "   |   line %d highlighted" % line)
 
     # ------------------------------------------------------------------ preview
 
@@ -447,6 +507,71 @@ class FilesView(tk.Frame):
         self.clipboard_clear()
         self.clipboard_append(path)
         self.app.toast("Path copied", "success")
+
+    def on_show_diff(self):
+        """F4.2 diff viewer: unified diff of the selected patched file against
+        its git HEAD version (marker-aware highlight in the dialog)."""
+        import difflib
+        sel = self.tree.selection()
+        if not sel:
+            return
+        path = self._path_of(sel[0])
+        if not os.path.isfile(path):
+            self.app.toast("Select a file first", "info")
+            return
+        rel = os.path.relpath(path, self.base_path)
+        old_text = None
+        if os.path.isdir(os.path.join(self.base_path, ".git")):
+            try:
+                proc = subprocess.run(["git", "show", "HEAD:%s" % rel],
+                                      cwd=self.base_path, capture_output=True,
+                                      text=True, timeout=30)
+                if proc.returncode == 0:
+                    old_text = proc.stdout
+            except (OSError, subprocess.TimeoutExpired):
+                old_text = None
+        if old_text is None:
+            self.app.toast("No git baseline for %s - not a tracked file" % rel,
+                           "info")
+            return
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                new_text = f.read()
+        except OSError as e:
+            self.app.toast("Could not read file: %s" % e, "error")
+            return
+        diff_lines = list(difflib.unified_diff(
+            old_text.splitlines(), new_text.splitlines(),
+            fromfile="HEAD/%s" % rel, tofile="working/%s" % rel, lineterm=""))
+        win = tk.Toplevel(self)
+        win.title("Diff - %s" % rel)
+        win.configure(bg=BG)
+        win.geometry("860x600")
+        text = tk.Text(win, bg="#101318", fg="#d8dee9", relief="flat",
+                       font=("DejaVu Sans Mono", 8), wrap="none")
+        ysb = ttk.Scrollbar(win, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=ysb.set)
+        text.pack(side="left", fill="both", expand=True)
+        ysb.pack(side="right", fill="y")
+        text.tag_configure("add", foreground=SUCCESS)
+        text.tag_configure("del", foreground=DANGER)
+        text.tag_configure("meta", foreground=MUTED)
+        text.tag_configure("marker", foreground=WARNING)
+        for line in diff_lines:
+            if line.startswith("+++") or line.startswith("---") or line.startswith("@@"):
+                text.insert("end", line + "\n", "meta")
+            elif line.startswith("+"):
+                text.insert("end", line + "\n", "add")
+            elif line.startswith("-"):
+                text.insert("end", line + "\n", "del")
+            else:
+                tag = "marker" if "PokeForge" in line and (">>>" in line or "<<<" in line) else ()
+                text.insert("end", line + "\n", tag or ())
+        text.configure(state="disabled")
+        if not diff_lines:
+            text.configure(state="normal")
+            text.insert("1.0", "(no difference against git HEAD)")
+            text.configure(state="disabled")
 
     def on_refresh(self):
         self._patched_cache.clear()

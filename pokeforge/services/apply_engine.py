@@ -761,6 +761,16 @@ def _regenerate_species_files(db: Database, project_id: str, p: _Patcher,
     entries = []
     for r in rows:
         data = row_to_camel("species", r)
+        # F1.3 forms: when the species has declared forms, reference the
+        # marker-wrapped static tables the forms service wrote
+        try:
+            forms = db.list_forms(project_id, r["constant_name"])
+        except Exception:
+            forms = []
+        if forms:
+            pascal = to_pascal_case(r["constant_name"].replace("SPECIES_", ""))
+            data["formSpeciesIdTable"] = "s%sFormSpeciesIdTable" % pascal
+            data["formChangeTable"] = "s%sFormChangeTable" % pascal
         entries.append(codegen.species_info_entry(
             data, r.get("learnset_moves") or [], r.get("evolutions") or []))
     info_content = (

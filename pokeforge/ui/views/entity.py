@@ -467,7 +467,8 @@ class SimpleEditor(EditorDialog):
             elif kind == "check":
                 self.form.add_check(label, var)
             elif kind == "combo":
-                self.form.add_combo(label, var, f.get("values", []))
+                self.form.add_combo(label, var, f.get("values", []),
+                                    descriptions=f.get("descriptions"))
             elif kind == "text":
                 holder = {"widget": None}
                 def make(cell, key=key, default=default):

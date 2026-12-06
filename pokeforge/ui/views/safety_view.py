@@ -12,12 +12,42 @@ from tkinter import ttk, filedialog, messagebox
 from typing import Any, Dict
 
 from ...services import apply_engine
+from ...services import emulator as emulator_svc
 from ...services import projects as project_mgr
 from ...services import smart_builder as smart_builder_service
+from ...services import toolchain as toolchain_doc
 from ..build_progress import BuildProgressDialog
 from ..theme import (BG, BORDER, DANGER, FG, MUTED, PRIMARY, SUCCESS, SURFACE, SURFACE_2,
                      WARNING)
 from ..widgets import ConfirmDialog, PageHeader, stat_pill
+
+
+def _bind_tooltip(widget, text: str):
+    """Minimal hover tooltip for clickable diagnostics (F0.1 affordance)."""
+    tip = {"win": None}
+
+    def show(_ev):
+        if tip["win"] is not None:
+            return
+        x = widget.winfo_rootx() + 12
+        y = widget.winfo_rooty() + widget.winfo_height() + 2
+        win = tk.Toplevel(widget)
+        win.overrideredirect(True)
+        win.geometry("+%d+%d" % (x, y))
+        tk.Label(win, text=text, bg="#241d2e", fg=FG, font=("DejaVu Sans", 8),
+                 padx=6, pady=3, justify="left").pack()
+        tip["win"] = win
+
+    def hide(_ev):
+        if tip["win"] is not None:
+            try:
+                tip["win"].destroy()
+            except Exception:
+                pass
+            tip["win"] = None
+
+    widget.bind("<Enter>", show)
+    widget.bind("<Leave>", hide)
 
 
 class SafetyView(tk.Frame):
@@ -31,6 +61,8 @@ class SafetyView(tk.Frame):
             "auto-fixing what it can, until a playable ROM is produced.",
             actions=[
                 ttk.Button(self, text="+ Create backup", command=self.on_backup),
+                ttk.Button(self, text="Play ROM", command=self.on_play_rom),
+                ttk.Button(self, text="Rebuild (clean)", command=self.on_clean_build),
                 ttk.Button(self, text="Build ROM (smart build)", style="Primary.TButton",
                            command=self.on_smart_build),
             ],
@@ -40,6 +72,11 @@ class SafetyView(tk.Frame):
                                     font=("DejaVu Sans", 9), wraplength=900,
                                     justify="left")
         self.status_line.pack(anchor="w", padx=24)
+        self.env_line = tk.Label(self, text="", bg=BG, fg=MUTED,
+                                 font=("DejaVu Sans", 8), wraplength=900,
+                                 justify="left")
+        self.env_line.pack(anchor="w", padx=24, pady=(2, 0))
+        self._refresh_env_line()
 
         split = tk.Frame(self, bg=BG)
         split.pack(fill="both", expand=True, padx=24, pady=(8, 20))
@@ -61,6 +98,20 @@ class SafetyView(tk.Frame):
         self._backups_card(right)
 
     # ------------------------------------------------------------------ cards
+
+    def _refresh_env_line(self):
+        """Toolchain doctor (F0.2) + incremental build status (F0.3)."""
+        report = toolchain_doc.load_report(self.app.db) or toolchain_doc.detect_and_store(self.app.db)
+        tc = "Toolchain: %s" % toolchain_doc.report_summary(report)
+        fg = SUCCESS if report.get("ready") else WARNING
+        project = self.app.project or {}
+        if project.get("last_build_at"):
+            ok = project.get("last_build_ok")
+            tc += "  |  Last build: %s (%s) in %ds" % (
+                project["last_build_at"],
+                "ok" if ok else "failed",
+                (project.get("last_build_duration_ms") or 0) // 1000)
+        self.env_line.configure(text=tc, fg=fg)
 
     def _build_checks_card(self, parent):
         card = tk.Frame(parent, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER)
@@ -269,10 +320,11 @@ class SafetyView(tk.Frame):
         threading.Thread(target=worker, daemon=True,
                          name="pokeforge-build").start()
 
-    def on_smart_build(self):
+    def on_smart_build(self, force_clean: bool = False):
         """Smart build: preflight -> REAL make -> diagnose -> fix -> rebuild
         until a playable ROM is produced. Streams everything into the live
-        progress window."""
+        progress window. With force_clean the build tree is cleaned first
+        ("Rebuild (clean)")."""
         if self.checking or not self.app.current_project_id:
             return
         if not self._ensure_base_bound():
@@ -289,12 +341,19 @@ class SafetyView(tk.Frame):
             else:
                 self._fail_build_build_view(str(data.get("error")))
 
+        subtitle = "Project: %s - real make + auto-fix loop" % project.get("name", "")
+        if force_clean:
+            subtitle += " - clean rebuild"
         dlg = BuildProgressDialog(
             self, title="Smart build - PokeForge",
-            subtitle="Project: %s - real make + auto-fix loop" % project.get("name", ""),
+            subtitle=subtitle,
             on_cancel=cancel_event.set, on_complete=complete)
-        dlg.log_line("Smart build: pre-flight checks, then a REAL make with the "
-                     "auto-fix loop (detect -> fix -> rebuild -> ROM)", "note")
+        if force_clean:
+            dlg.log_line("Clean rebuild: make clean, pre-flight checks, then a REAL "
+                         "make with the auto-fix loop", "note")
+        else:
+            dlg.log_line("Smart build: pre-flight checks, then a REAL make with the "
+                         "auto-fix loop (detect -> fix -> rebuild -> ROM)", "note")
         self.status_line.configure(
             text="Smart build running - see the live progress window "
                  "(a real make can take several minutes)", fg=WARNING)
@@ -302,15 +361,56 @@ class SafetyView(tk.Frame):
         def run():
             return smart_builder_service.run_smart_build(
                 self.app.db, self.app.current_project_id,
-                on_event=dlg.emit, cancel=cancel_event)
+                on_event=dlg.emit, cancel=cancel_event, force_clean=force_clean)
 
         self._spawn_build_worker(dlg, run, complete)
+
+    def on_clean_build(self):
+        """F0.3: explicit Rebuild (clean) - make clean + full rebuild."""
+        self.on_smart_build(force_clean=True)
+
+    def on_play_rom(self):
+        """F3.1: open the latest ROM in the configured emulator."""
+        project = self.app.project or {}
+        rom = emulator_svc.latest_rom(project.get("base_path"))
+        if not rom:
+            messagebox.showinfo(
+                "No ROM yet",
+                "No .gba ROM was found for this project yet - run the smart "
+                "build first, then Play ROM will launch it.", parent=self)
+            return
+        emulator_path = project.get("emulator_path") or emulator_svc.autodetect()
+        if not emulator_path:
+            picked = filedialog.askopenfilename(
+                parent=self, title="Choose your GBA emulator (e.g. mGBA)")
+            if not picked:
+                messagebox.showinfo(
+                    "No emulator",
+                    "No GBA emulator was detected on PATH. Install mGBA or "
+                    "VBA-M, or set the emulator path in Settings.", parent=self)
+                return
+            emulator_path = picked
+            self.app.db.update_project(self.app.current_project_id,
+                                       {"emulator_path": emulator_path})
+        result = emulator_svc.launch(emulator_path, rom)
+        if result.get("ok"):
+            self.app.toast("Launched %s" % os.path.basename(rom), "success")
+        else:
+            self.app.toast("Could not launch emulator: %s" % result.get("error"), "error")
 
     def _done_smart_build(self, result):
         ok = result["ok"]
         n_fixes = len([f for f in result["fixes"] if f.get("changed")])
         n_err = len(result["errors"])
-        if result.get("cancelled"):
+        if result.get("up_to_date"):
+            rom = result.get("rom") or {}
+            text = "ROM is up to date - skipped the compile (nothing changed "
+            if rom.get("found"):
+                text += "- %s" % (rom.get("output_path") or rom["path"])
+            text += ". Use Rebuild (clean) to force a full rebuild."
+            self.status_line.configure(text=text, fg=SUCCESS)
+            self.app.toast("ROM is up to date", "success")
+        elif result.get("cancelled"):
             text = "Smart build cancelled after %d pass(es)" % result["iterations"]
             self.status_line.configure(text=text, fg=WARNING)
             self.app.toast("Smart build cancelled", "info")
@@ -329,6 +429,7 @@ class SafetyView(tk.Frame):
             self.status_line.configure(text=text, fg=DANGER)
             self.app.toast("Smart build could not produce a ROM", "error")
         self._render_checks()
+        self._refresh_env_line()
         self.app._refresh_topbar()
 
     def _fail_build_build_view(self, message: str):
@@ -367,9 +468,27 @@ class SafetyView(tk.Frame):
                          padx=6).pack(side="left")
                 msg = e.get("message") if isinstance(e, dict) else str(e)
                 loc = e.get("file", "") if isinstance(e, dict) else ""
-                tk.Label(row, text="%s  %s" % (loc, msg), bg=BG, fg=FG,
-                         wraplength=700, justify="left",
-                         font=("DejaVu Sans", 9)).pack(side="left", fill="x", padx=8)
+                line = (e.get("line") or 0) if isinstance(e, dict) else 0
+                lbl = tk.Label(row, text="%s  %s" % (loc, msg), bg=BG, fg=FG,
+                               wraplength=700, justify="left",
+                               font=("DejaVu Sans", 9))
+                lbl.pack(side="left", fill="x", padx=8)
+                if isinstance(e, dict) and e.get("file"):
+                    # F0.1: click the diagnostic -> Project Files at file:line
+                    lbl.configure(fg=PRIMARY, cursor="hand2")
+                    tooltip = "Click to open %s%s in the file viewer" % (
+                        e["file"], (":%d" % line) if line else "")
+                    _bind_tooltip(lbl, tooltip)
+
+                    def _jump(ev, rel=e["file"], ln=line):
+                        self.app.reveal_file_line(rel, ln)
+                        win.destroy()
+
+                    lbl.bind("<Button-1>", _jump)
+                    tk.Label(row, text="open >  ", bg=BG, fg=PRIMARY,
+                             font=("DejaVu Sans", 8), cursor="hand2").pack(side="right")
+                elif isinstance(e, dict):
+                    lbl.configure(wraplength=700)
 
         fixes = check.get("fixes") or []
         fixes_frame = tk.Frame(nb, bg=BG)
@@ -411,10 +530,19 @@ class SafetyView(tk.Frame):
                              font=("DejaVu Sans", 9), wraplength=680,
                              justify="left").pack(anchor="w", padx=10, pady=(2, 4))
                 if fix.get("files"):
-                    tk.Label(card, text="files: %s" % ", ".join(fix["files"]),
-                             bg=SURFACE, fg=PRIMARY,
-                             font=("DejaVu Sans", 8), wraplength=680,
-                             justify="left").pack(anchor="w", padx=10, pady=(0, 4))
+                    files_lbl = tk.Label(card, text="files: %s" % ", ".join(fix["files"]),
+                                         bg=SURFACE, fg=PRIMARY,
+                                         font=("DejaVu Sans", 8), wraplength=680,
+                                         justify="left", cursor="hand2")
+                    files_lbl.pack(anchor="w", padx=10, pady=(0, 4))
+                    first_file = fix["files"][0]
+                    _bind_tooltip(files_lbl, "Click to open %s in the file viewer" % first_file)
+
+                    def _open_fix_file(ev, rel=first_file):
+                        self.app.reveal_file_line(rel, 0)
+                        win.destroy()
+
+                    files_lbl.bind("<Button-1>", _open_fix_file)
                 if fix.get("guidance"):
                     tk.Label(card, text="Hint: %s" % fix["guidance"], bg="#241d2e",
                              fg=FG, font=("DejaVu Sans", 9), wraplength=660,
@@ -433,6 +561,63 @@ class SafetyView(tk.Frame):
         ysb.pack(side="right", fill="y")
         text.insert("1.0", check.get("stdout", "") + "\n\n" + check.get("stderr", ""))
         text.configure(state="disabled")
+
+        # F0.5: persisted build journal viewer + export
+        journal_frame = tk.Frame(nb, bg=BG)
+        nb.add(journal_frame, text="Journal")
+        events = []
+        try:
+            events = self.app.db.list_build_events(check["id"])
+        except Exception:
+            events = []
+        jtext = tk.Text(journal_frame, bg="#101318", fg="#d8dee9",
+                        font=("DejaVu Sans Mono", 8), relief="flat", wrap="none")
+        jysb = ttk.Scrollbar(journal_frame, orient="vertical", command=jtext.yview)
+        jtext.configure(yscrollcommand=jysb.set)
+        jtext.pack(side="left", fill="both", expand=True)
+        jysb.pack(side="right", fill="y")
+        if events:
+            for ev in events:
+                jtext.insert("end", "%s  [%s]  %s\n" % (
+                    ev.get("created_at", "")[11:19] or "--:--:--",
+                    ev.get("stream", ""), ev.get("message", "")))
+        else:
+            jtext.insert("1.0", "No journal events persisted for this build "
+                                "(older build or up-to-date skip).")
+        jtext.configure(state="disabled")
+
+        export_row = tk.Frame(wrap, bg=BG)
+        export_row.pack(fill="x", pady=(8, 0))
+
+        def _export_log():
+            target = filedialog.asksaveasfilename(
+                parent=win, title="Export build log",
+                defaultextension=".log",
+                initialfile="pokeforge-build-%s.log"
+                            % check["created_at"][:19].replace(":", "")
+                            .replace("T", "-"))
+            if not target:
+                return
+            try:
+                with open(target, "w", encoding="utf-8") as f:
+                    f.write("PokeForge smart build %s\n" % check["created_at"])
+                    f.write("ok=%s errors=%d warnings=%d duration=%dms\n\n"
+                            % (check["ok"], len(check["errors"]),
+                               len(check["warnings"]), check["duration_ms"]))
+                    for ev in events:
+                        f.write("%s [%s] %s\n" % (ev.get("created_at", ""),
+                                                  ev.get("stream", ""),
+                                                  ev.get("message", "")))
+                    f.write("\n--- stdout ---\n%s\n\n--- stderr ---\n%s\n"
+                            % (check.get("stdout", ""), check.get("stderr", "")))
+                self.app.toast("Build log exported", "success")
+            except OSError as e:
+                self.app.toast("Export failed: %s" % e, "error")
+
+        ttk.Button(export_row, text="Export log...", command=_export_log).pack(
+            side="right")
+        tk.Label(export_row, text="%d journal event(s)" % len(events),
+                 bg=BG, fg=MUTED, font=("DejaVu Sans", 8)).pack(side="left", padx=6)
 
     def on_backup(self):
         if not self.app.current_project_id:

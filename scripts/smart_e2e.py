@@ -56,7 +56,7 @@ def log(msg):
 
 def make_env():
     env = dict(os.environ)
-    dkp = "/home/z/dkroot/opt/devkitpro"
+    dkp = os.environ.get("DEVKITPRO") or "/home/z/my-project/toolchain/root/opt/devkitpro"
     env["DEVKITPRO"] = dkp
     env["DEVKITARM"] = os.path.join(dkp, "devkitARM")
     env["PATH"] = (os.path.join(dkp, "devkitARM", "bin") + os.pathsep
