@@ -37,6 +37,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import projects as project_mgr
 from . import apply_engine
 from . import toolchain as toolchain_doc
+from . import applog
 from . import incremental
 from .build_check import (_run_make, _devkit_env, parse_gcc_issues, GCC_ERROR_RE)
 from ..constants import (BODY_COLORS, BUILTIN_ABILITIES, EGG_GROUPS, GROWTH_RATES,
@@ -224,17 +225,17 @@ class _Ctx:
 _ENUM_CACHE: Dict[str, Tuple[float, Dict[str, set]]] = {}
 
 
-def _locate_devkitarm() -> Optional[str]:
-    """Return the devkitARM bin directory, or None."""
-    for dkp in ("/opt/devkitpro", os.path.expanduser("~/devkitpro"),
-                os.path.expanduser("~/dkroot/opt/devkitpro")):
-        cand = os.path.join(dkp, "devkitARM", "bin", "arm-none-eabi-gcc")
-        if os.path.isfile(cand):
-            return os.path.join(dkp, "devkitARM", "bin")
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        if os.path.isfile(os.path.join(d, "arm-none-eabi-gcc")):
-            return d
-    return None
+def _locate_devkitarm(db: Any = None) -> Optional[str]:
+    """Return the devkitARM bin directory, or None.
+
+    Delegates to the toolchain service's tiered discovery (env overrides,
+    the Settings toolchain path, standard roots, PATH derivation, bounded
+    filesystem scan) so a devkitARM installed outside /opt/devkitpro is
+    still found and the build can actually produce a ROM."""
+    try:
+        return toolchain_doc.locate_devkitarm_bin(db=db)
+    except Exception:
+        return None
 
 
 def _checkout_constants(base_path: Optional[str]) -> Dict[str, set]:
@@ -861,9 +862,9 @@ class ToolchainFixer(_Fixer):
         return any(d.kind == "toolchain" for d in ctx.diagnostics)
 
     def apply(self, ctx: _Ctx) -> Optional[Dict[str, Any]]:
-        bin_dir = _locate_devkitarm()
+        bin_dir = _locate_devkitarm(ctx.db)
         if bin_dir:
-            env = _devkit_env()
+            env = _devkit_env(ctx.db)
             if bin_dir not in env.get("PATH", ""):
                 env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
             dkp = os.path.dirname(os.path.dirname(bin_dir))
@@ -873,11 +874,13 @@ class ToolchainFixer(_Fixer):
             return _mkfix(self.id, "devkitARM located",
                           "Using toolchain at %s" % bin_dir, changed=True)
         return _mkfix(
-            self.id, "devkitARM not found", "No arm-none-eabi toolchain on this machine.",
+            self.id, "devkitARM not found",
+            "No arm-none-eabi toolchain on this machine.",
             changed=False,
-            guidance="Install devkitPro (devkitARM + gba-tools) from https://devkitpro.org "
-                     "and set DEVKITPRO/DEVKITARM, or bind a project without a checkout "
-                     "to use the simulated consistency check.")
+            guidance="Install devkitPro (devkitARM + gba-tools) from "
+                     "https://devkitpro.org and set DEVKITPRO/DEVKITARM, or "
+                     "point Settings -> Toolchain (devkitPro) at an existing "
+                     "install - the smart build then compiles a real ROM.")
 
 
 class SubmoduleFixer(_Fixer):
@@ -1118,7 +1121,7 @@ class StaleBuildFixer(_Fixer):
         try:
             proc = subprocess.run(["make", "clean"], cwd=ctx.base_path,
                                   capture_output=True, text=True, timeout=300,
-                                  env=ctx.env or _devkit_env())
+                                  env=ctx.env or _devkit_env(ctx.db))
         except (subprocess.TimeoutExpired, OSError) as e:
             return _mkfix(self.id, "make clean failed", str(e), changed=False)
         ctx.clean_done = True
@@ -1286,6 +1289,16 @@ class SmartBuilder:
             msg = _journal_message(event, data)
             if msg:
                 self._journal.append((event, msg))
+        # error-log system: tee every meaningful event (and every make
+        # line) into the full per-build log file
+        log = getattr(self, "_build_log", None)
+        if log is not None:
+            if event == "make-output":
+                log.write(str(data.get("line", "")))
+            else:
+                msg = _journal_message(event, data)
+                if msg:
+                    log.write("[%s] %s" % (event, msg))
         try:
             self._on_event(event, **data)
         except Exception:
@@ -1314,15 +1327,16 @@ class SmartBuilder:
                          "pokeemerald-expansion, use an existing checkout, or "
                          "pick the extracted Axolote Demo Hack folder)."))
             return False
-        # 2. toolchain doctor (F0.2): real diagnostics + guided checklist.
+        # 2. toolchain doctor (F0.2 + discovery overhaul): real diagnostics,
+        #    guided checklist and TIERED DISCOVERY (env overrides, the
+        #    Settings toolchain path, standard roots, PATH, filesystem scan).
         #    The smart build never simulates, so a missing toolchain stays a
-        #    hard stop - but now the stop tells the user exactly what to do.
-        #    The gate stays on _locate_devkitarm (tests stub it for fake
-        #    make runs); the doctor supplies the diagnostics and checklist.
-        ctx.env = _devkit_env()
-        tc_report = toolchain_doc.detect()
+        #    hard stop - but now the stop tells the user exactly what to do,
+        #    and a devkitARM outside /opt/devkitpro is actually found.
+        ctx.env = _devkit_env(self.db)
+        tc_report = toolchain_doc.detect(db=self.db)
         toolchain_doc.save_report(self.db, tc_report)
-        if self.require_toolchain and _locate_devkitarm() is None:
+        if self.require_toolchain and _locate_devkitarm(self.db) is None:
             ctx.emit("note", text="toolchain doctor: %s"
                      % toolchain_doc.report_summary(tc_report))
             for problem in tc_report.get("problems") or []:
@@ -1336,16 +1350,21 @@ class SmartBuilder:
                 guidance="\n".join(tc_report.get("checklist") or
                                    ["Install devkitPro (devkitARM + gba-tools) "
                                     "from https://devkitpro.org and set "
-                                    "DEVKITPRO/DEVKITARM, then run the smart "
-                                    "build again. The smart build never "
-                                    "simulates."])))
+                                    "DEVKITPRO/DEVKITARM, or point Settings -> "
+                                    "Toolchain (devkitPro) at your install, then "
+                                    "run the smart build again. The smart build "
+                                    "never simulates."])))
             return False
         if tc_report["ready"]:
             ctx.env = tc_report["env"]
+            src = tc_report.get("source") or ""
+            if src and src != "standard location":
+                ctx.emit("note", text="devkitARM found via %s: %s"
+                         % (src, tc_report.get("devkitpro")))
         else:
-            bin_dir = _locate_devkitarm()
+            bin_dir = _locate_devkitarm(self.db)
             if bin_dir:
-                env = _devkit_env()
+                env = _devkit_env(self.db)
                 env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
                 dkp = os.path.dirname(os.path.dirname(bin_dir))
                 env.setdefault("DEVKITPRO", dkp)
@@ -1461,6 +1480,13 @@ class SmartBuilder:
         base_path = project.get("base_path")
         ctx = _Ctx(self.db, self.project_id, project, base_path, self.emit)
 
+        # error-log system: every event and every make line of THIS run is
+        # teed into a full (untruncated) per-build log file on disk; the
+        # database only keeps the tail of the make output
+        build_log = applog.BuildLog(project.get("name", ""))
+        self._build_log = build_log
+        self.emit("note", text="full build log: %s" % build_log.path)
+
         self.emit("start", project=project.get("name", ""))
 
         # F0.3 incremental control: nothing changed since the last successful
@@ -1471,6 +1497,7 @@ class SmartBuilder:
             self._progress(100, "Up to date")
             self.emit("note", text="no data or checkout changes since the last "
                                    "successful build - skipping the compile")
+            build_log.close()
             outcome = {
                 "ok": True, "mode": "make", "iterations": 0,
                 "fixes": [], "check": None, "rom": rom,
@@ -1478,6 +1505,7 @@ class SmartBuilder:
                 "duration_ms": int((time.time() - start) * 1000),
                 "errors": [], "warnings": [], "stdout": "",
                 "stderr": "", "up_to_date": True,
+                "log_file": build_log.path,
             }
             self.emit("done", ok=True, iterations=0, fixes=[], rom=rom,
                       stop_reason="", cancelled=False,
@@ -1491,7 +1519,7 @@ class SmartBuilder:
             try:
                 subprocess.run(["make", "clean"], cwd=base_path,
                                capture_output=True, text=True, timeout=600,
-                               env=ctx.env or _devkit_env())
+                               env=ctx.env or _devkit_env(self.db))
                 ctx.clean_done = True
             except (subprocess.TimeoutExpired, OSError) as e:
                 ctx.emit("note", text="make clean failed: %s" % e)
@@ -1586,6 +1614,8 @@ class SmartBuilder:
         final = result or {"ok": False, "returncode": 1, "stdout": "",
                            "stderr": stop_reason, "errors": [], "warnings": [],
                            "duration_ms": 0}
+        # close the full per-build log before referencing it from the row
+        build_log.close()
         check = self.db.save_build_check(
             self.project_id,
             final.get("ok", False),
@@ -1599,6 +1629,7 @@ class SmartBuilder:
             fixes=ctx.fixes,
             build_mode="make",
             iterations=ctx.iteration,
+            log_file=build_log.path,
         )
         check["errors"] = json.loads(check.get("errors_json") or "[]")
         check["warnings"] = json.loads(check.get("warnings_json") or "[]")
@@ -1635,9 +1666,25 @@ class SmartBuilder:
             "warnings": final.get("warnings") or [],
             "stdout": final.get("stdout", ""),
             "stderr": final.get("stderr", ""),
+            "log_file": build_log.path,
         }
         self._progress(100, "Cancelled" if cancelled else
                        ("Done - ROM ready" if outcome["ok"] else "Stopped"))
+        # keep a summary in the rotating application log too, so failures
+        # are diagnosable even without opening the per-build file
+        try:
+            log = applog.logger()
+            if outcome["ok"]:
+                log.info("smart build OK: %s (%d pass(es), %d fix(es), %.1fs, ROM %s)",
+                         project.get("name", ""), ctx.iteration,
+                         len([f for f in ctx.fixes if f.get("changed")]),
+                         duration_ms / 1000.0, rom.get("path", ""))
+            else:
+                log.error("smart build STOPPED: %s (%d error(s) remain, log %s)",
+                          stop_reason, len(final.get("errors") or []),
+                          build_log.path)
+        except Exception:
+            pass
         self.emit("done", **{k: v for k, v in outcome.items() if k != "check"})
         return outcome
 

@@ -6,7 +6,10 @@
 # can. This module keeps the shared plumbing the smart builder drives:
 #
 #   * parse_gcc_issues - turn gcc/tool diagnostics into structured dicts
-#   * _devkit_env     - locate devkitPro (devkitARM) toolchain paths
+#   * _devkit_env     - environment for make (delegates the devkitPro
+#                       discovery to services/toolchain.py: env vars,
+#                       standard roots, PATH, the Settings path and a
+#                       bounded filesystem scan - all in one place)
 #   * _run_make       - streamable, cancellable, process-group-safe make
 
 from __future__ import annotations
@@ -18,6 +21,8 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
+
+from . import toolchain as toolchain_doc
 
 GCC_ERROR_RE = re.compile(r"^([^\s:]+):(\d+):(\d+):\s*(error|warning|fatal error):\s*(.*)$", re.MULTILINE)
 # tools like trainerproc report "file:line:" without a column
@@ -38,26 +43,17 @@ def parse_gcc_issues(stderr: str) -> List[Dict[str, Any]]:
     return out
 
 
-def _devkit_env() -> Dict[str, str]:
+def _devkit_env(db: Any = None) -> Dict[str, str]:
     """Return an env dict with DEVKITPRO/DEVKITARM set when a devkitPro
-    toolchain can be located (standard locations or an existing env)."""
-    env = dict(os.environ)
-    if env.get("DEVKITPRO") and env.get("DEVKITARM"):
-        return env
-    candidates = [
-        "/opt/devkitpro",                      # standard install
-        os.path.expanduser("~/devkitpro"),
-        os.path.expanduser("~/dkroot/opt/devkitpro"),
-    ]
-    for dkp in candidates:
-        if os.path.isdir(os.path.join(dkp, "devkitARM", "bin")):
-            env["DEVKITPRO"] = dkp
-            env["DEVKITARM"] = os.path.join(dkp, "devkitARM")
-            env["PATH"] = (os.path.join(dkp, "devkitARM", "bin")
-                           + os.pathsep + os.path.join(dkp, "tools", "bin")
-                           + os.pathsep + env.get("PATH", ""))
-            return env
-    return env
+    toolchain can be located. Discovery lives in services/toolchain.py
+    (env overrides, the Settings path, standard roots, PATH derivation
+    and a bounded filesystem scan), so a devkitARM installed outside
+    /opt/devkitpro is found here too."""
+    try:
+        return toolchain_doc.make_env(db=db)
+    except Exception:
+        # never let discovery problems kill a build before it starts
+        return dict(os.environ)
 
 
 def _terminate_tree(proc: subprocess.Popen) -> None:

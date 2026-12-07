@@ -269,6 +269,8 @@ class BuildProgressDialog(tk.Toplevel):
                                 (rom.get("size") or 0) / 1048576.0,
                                 rom.get("title", ""), rom.get("code", "")),
                              "ok")
+                if rom.get("output_path"):
+                    self._append("Published: %s" % rom["output_path"], "ok")
             color, text = SUCCESS, "PASSED"
         else:
             reason = result.get("stop_reason") or "build failed"
@@ -281,6 +283,10 @@ class BuildProgressDialog(tk.Toplevel):
                 else:
                     self._append(str(e), "err")
             color, text = DANGER, "FAILED"
+        # error-log system: point at the full untruncated log on disk
+        log_file = result.get("log_file")
+        if log_file:
+            self._append("full build log saved to: %s" % log_file, "note")
         self._append("total time %.1fs" % (time.time() - self._start), "note")
         self.subtitle_var.set(
             (self.subtitle_var.get() + "  -  %s" % text).strip(" -"))

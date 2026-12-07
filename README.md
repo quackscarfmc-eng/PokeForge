@@ -68,10 +68,22 @@ only.
   Route 101/102/103 wild tables and (up to three) to the starter bag, so new
   content is playable the moment you start the ROM (toggle in Settings).
 - **Smart builds that produce ROMs** — a REAL `make -j$(nproc)` in your
-  checkout (devkitARM auto-detected at `/opt/devkitpro` or `~/dkroot/opt/devkitpro`),
-  an auto-fix loop that repairs what the build flags, and the resulting
-  `.gba` published next to the checkout. No checkout or toolchain means an
-  honest stop with guidance — never a simulated build.
+  checkout, an auto-fix loop that repairs what the build flags, and the
+  resulting `.gba` published next to the checkout. No checkout or toolchain
+  means an honest stop with guidance — never a simulated build.
+- **devkitPro discovery that actually finds your toolchain** — env
+  overrides (`POKEFORGE_DEVKITPRO` / `DEVKITPRO`), the *Toolchain*
+  setting in Settings, standard roots, PATH derivation and a bounded
+  filesystem scan around the app; a devkitARM installed anywhere is
+  found, and Settings → *Toolchain (devkitPro)* lets you browse to it,
+  re-detect and test it.
+- **Error-log system** — a rotating application log
+  (`~/.local/share/pokeforge/logs/pokeforge.log`), one **full untruncated
+  log per smart build** (`logs/builds/<timestamp>-smart-build.log`, the
+  DB only keeps the tail), uncaught exceptions from every thread and Tk
+  callback captured with tracebacks, an in-app log viewer, *Copy
+  diagnostics* / *Open full build log* / *Export log* buttons, and every
+  stopped build points at its log file.
 - **Ctrl+K command palette**, toasts, dark PokéForge-red theme.
 
 ## Roadmap features (P0-P4, v1.2)
@@ -111,6 +123,65 @@ New schema (v3, additive): `build_events`, `effects_cache`, `forms`,
 - `python3-tk` (Debian/Ubuntu: `sudo apt install python3-tk`)
 - To build from source: `gcc`, `make` (`sudo apt install build-essential`)
 - Optional for cloning/patching: `git`
+
+The ROM build toolchain itself (devkitARM, make, git, python3) does **not**
+need to be installed by hand: on first launch (and before every smart build)
+PokeForge detects what is missing and **prompts to install it automatically**
+for the detected operating system - see "Toolchain setup & dependencies".
+
+## Toolchain setup & dependencies (automatic)
+
+PokeForge detects your OS (Linux distribution / macOS / Windows), the
+package manager and every component a real ROM build needs (devkitARM,
+GNU make, git, python3, host gcc). When something is missing it offers to
+install everything with the correct commands for your system:
+
+- **Debian/Ubuntu (apt)**: installs host tools, downloads the official
+  `devkitpro-pacman` .deb from GitHub releases (or the documented
+  `apt.devkitpro.org` installer script when GitHub is unreachable), then
+  `dkp-pacman -S devkitARM gba-tools`.
+- **Arch (pacman)**: enables the current official `[dkp-libs]` +
+  `[dkp-linux]` repositories (cleaning up the outdated single-repo block
+  older versions wrote, whose URL returns 404 today), imports the
+  devkitPro signing key and installs the toolchain with the system pacman.
+- **Fedora/RHEL/openSUSE/Alpine/Void**: installs host tools plus the
+  `pacman` package, then uses the same devkitPro repository route.
+- **Any other Linux**: downloads the official devkitARM component packages
+  straight from the devkitPro repository databases and unpacks them into
+  `~/opt/devkitpro` - no package manager needed.
+- **Windows**: `winget` for git/python (with manual-installer fallbacks),
+  then the official devkitPro installer (keep GBA Development selected).
+- **macOS**: Homebrew/CLT for host tools, then the devkitPro pacman .pkg.
+
+### Fallbacks for every requirement
+
+Every step carries ordered fallback strategies, so a failing primary
+mirror does not abort the install:
+
+- pacman repository setup retries with a forced database refresh
+  (`-Syy`), an alternate repository layout, and finally a best-effort
+  configuration that lets the plan continue;
+- the devkitARM step retries with explicit package names, with
+  devkitPro's own `dkp-pacman` when installed, and at last with the
+  mirror-independent direct download from `pkg.devkitpro.org`;
+- host package installs retry without a database refresh (apt), from the
+  local cache (dnf), or with a forced refresh (pacman);
+- winget/brew/GitHub-download steps fall back to the documented official
+  installer scripts and download pages.
+
+The live console shows `RETRY` lines as each alternative is attempted and
+marks steps finished via a fallback as `OK ... (via fallback ...)`. A step
+only fails after every strategy failed, and the official manual guide is
+shown at that point.
+
+The installer streams every command into a live console, requests
+administrator rights through the OS (sudo / pkexec; on a terminal-less
+system it writes a ready-made `install-root-*.sh` script you can run
+yourself), skips steps that are already satisfied, can be cancelled, and
+keeps a full per-run log under `~/.local/share/pokeforge/logs/toolchain/`.
+It is always available from Settings -> Toolchain -> "Install missing
+dependencies...", the Ctrl+K command palette, and the prompt shown before
+a smart build on a machine that cannot compile yet.
 
 ## Run from source
 
@@ -200,7 +271,7 @@ Fixers included today:
 
 | Flagged issue | Automatic repair |
 | --- | --- |
-| devkitARM not found / `DEVKITARM` unset | hard stop with devkitPro install guidance — a real ROM cannot be compiled, and the smart build NEVER falls back to a simulation |
+| devkitARM not found anywhere | hard stop with the per-distro install checklist AND the two ways to point PokeForge at an existing install (Settings → Toolchain, `POKEFORGE_DEVKITPRO`) — a real ROM cannot be compiled, and the smart build NEVER falls back to a simulation |
 | no expansion checkout bound | hard stop with guidance (bind in Settings / New project / pick the demo folder); the UI offers to bind one on the spot |
 | missing git submodule (`tools/…`) | `git submodule update --init --recursive` |
 | deleted/drifted generated file (`custom_pokeforge.h`) | regenerated from the project database |
@@ -226,6 +297,24 @@ happens, errors in red, applied fixes in green). **Cancel** terminates the
 whole make process tree mid-build and records the partial run in the audit
 trail; **Copy log** puts the console on the clipboard. The window never
 blocks the app - you can keep editing while a ROM builds.
+
+### Error logs: nothing is lost
+
+The DB row of a build keeps only the last 20 KB of make output; the error-log
+system keeps everything else:
+
+* `~/.local/share/pokeforge/logs/pokeforge.log` — rotating app log
+  (uncaught exceptions from any thread and any Tk callback, toolchain
+  discoveries, build outcomes), viewable in-app from Settings → *View app
+  log*.
+* `~/.local/share/pokeforge/logs/builds/<timestamp>-smart-build.log` — the
+  FULL make output and every builder event of that run, referenced by the
+  build's check row (`log_file` column), linked from the check details
+  (*Open full build log…*) and included in *Export log…*.
+* The progress window and the Build & Safety status line print the full-log
+  path whenever a build stops, and *Copy diagnostics* puts a complete
+  summary (outcome, errors, fixes, log paths) on the clipboard for bug
+  reports.
 
 ### Thread safety
 

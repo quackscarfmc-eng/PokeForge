@@ -48,6 +48,11 @@ class PokeForgeApp(tk.Tk):
         self.minsize(1024, 640)
         theme.apply_theme(self)
 
+        # error-log system: uncaught exceptions inside Tk callbacks land in
+        # the rotating app log with a full traceback (and a visible toast),
+        # instead of silently killing the callback
+        self._tk_error_count = 0
+
         self.current_project_id: Optional[str] = self.db.get_setting("current_project_id")
         if self.current_project_id and not self.db.get_project(self.current_project_id):
             self.current_project_id = None
@@ -62,7 +67,29 @@ class PokeForgeApp(tk.Tk):
         if not self.db.list_projects():
             self.after(300, self._suggest_seed)
 
+        # toolchain setup prompt: when the machine cannot compile ROMs yet,
+        # offer the OS-aware installer once per session (background detect,
+        # never blocks startup; "Don't ask again" persists)
+        self.after(900, self._prompt_toolchain_setup)
+
         self.show_view(self.current_view_id)
+
+    # ------------------------------------------------------------------
+    # Error-log system: Tk callback exceptions -> rotating app log
+    # ------------------------------------------------------------------
+
+    def report_callback_exception(self, exc, val, tb):
+        """Called by Tkinter when an event handler raises. Log it with the
+        full traceback, keep the app alive and surface a toast with the
+        log location so the user can attach it to a bug report."""
+        from ..services import applog
+        applog.log_exception("Tk callback", val)
+        self._tk_error_count += 1
+        try:
+            self.toast("Unexpected error (%s) — logged to %s"
+                       % (type(val).__name__, applog.default_log_path()), "error")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Layout
@@ -279,6 +306,54 @@ class PokeForgeApp(tk.Tk):
         self.show_view(VIEW_FILES)
 
     # ------------------------------------------------------------------
+    # Toolchain setup prompt (OS-aware installer)
+    # ------------------------------------------------------------------
+
+    def _prompt_toolchain_setup(self):
+        """Detect in the background; prompt only when something is missing
+        AND the user has not asked us to stop asking."""
+        if self.db.get_setting("toolchain_setup_dismissed") == "1":
+            return
+
+        import threading as _threading
+        box: Dict[str, Any] = {}
+
+        def detect():
+            try:
+                from ..services import toolchain as doctor
+                report = doctor.detect(db=self.db)
+                doctor.save_report(self.db, report)
+                box["report"] = report
+            except Exception as e:
+                from ..services import applog
+                applog.log_exception("startup toolchain detect", e)
+
+        def check():
+            report = box.get("report")
+            if not report or report.get("ready"):
+                return
+            if not self.winfo_exists():
+                return
+            from .toolchain_setup import ToolchainSetupPrompt
+            ToolchainSetupPrompt(self, report)
+
+        def poll():
+            if "report" in box or not _detector.is_alive():
+                check()
+            elif self.winfo_exists():
+                self.after(150, poll)
+
+        _detector = _threading.Thread(target=detect, daemon=True,
+                                      name="pf-startup-detect")
+        _detector.start()
+        self.after(150, poll)
+
+    def open_toolchain_setup(self):
+        """Open the Setup & dependencies window (installer)."""
+        from .toolchain_setup import ToolchainSetupWindow
+        ToolchainSetupWindow.open(self)
+
+    # ------------------------------------------------------------------
     # Project management
     # ------------------------------------------------------------------
 
@@ -462,6 +537,8 @@ class PokeForgeApp(tk.Tk):
                      "handler": lambda: self.new_project_dialog()})
         cmds.append({"label": "Manage projects",
                      "handler": lambda: self.show_view("project_picker")})
+        cmds.append({"label": "Setup toolchain & dependencies",
+                     "handler": self.open_toolchain_setup})
         if self.current_project_id:
             cmds.append({"label": "Build ROM (smart build)",
                          "handler": lambda: self.show_view(VIEW_SAFETY, run_smart=True)})
@@ -537,5 +614,8 @@ class PokeForgeApp(tk.Tk):
 
 
 def run() -> None:
+    from ..services import applog
+    applog.setup()
+    applog.install_excepthooks()
     app = PokeForgeApp()
     app.mainloop()

@@ -176,7 +176,7 @@ def main():
     # --- harness: inject the fake make + fake toolchain locator ------------
     real_run = smart_builder.run_smart_build
     real_locate = smart_builder._locate_devkitarm
-    smart_builder._locate_devkitarm = lambda: "/usr/fake-devkitarm/bin"
+    smart_builder._locate_devkitarm = lambda db=None: "/usr/fake-devkitarm/bin"
 
     def patched_run(db_ref, project_id, **kw):
         kw.setdefault("make_command", make_cmd)

@@ -12,10 +12,13 @@ from tkinter import ttk, filedialog, messagebox
 from typing import Any, Dict
 
 from ...services import apply_engine
+from ...services import applog
 from ...services import emulator as emulator_svc
 from ...services import projects as project_mgr
 from ...services import smart_builder as smart_builder_service
 from ...services import toolchain as toolchain_doc
+from ...services import toolchain_install as installer
+from ...services.toolchain_install import COMPONENT_LABELS
 from ..build_progress import BuildProgressDialog
 from ..theme import (BG, BORDER, DANGER, FG, MUTED, PRIMARY, SUCCESS, SURFACE, SURFACE_2,
                      WARNING)
@@ -100,8 +103,10 @@ class SafetyView(tk.Frame):
     # ------------------------------------------------------------------ cards
 
     def _refresh_env_line(self):
-        """Toolchain doctor (F0.2) + incremental build status (F0.3)."""
-        report = toolchain_doc.load_report(self.app.db) or toolchain_doc.detect_and_store(self.app.db)
+        """Toolchain doctor (F0.2, tiered discovery) + incremental build
+        status (F0.3). Re-probes so a toolchain installed while the app
+        was running is picked up here too."""
+        report = toolchain_doc.detect_and_store(self.app.db, refresh=True)
         tc = "Toolchain: %s" % toolchain_doc.report_summary(report)
         fg = SUCCESS if report.get("ready") else WARNING
         project = self.app.project or {}
@@ -329,6 +334,11 @@ class SafetyView(tk.Frame):
             return
         if not self._ensure_base_bound():
             return
+        # toolchain gate: the smart build never simulates, so a missing
+        # devkitARM/make is a hard stop - offer the OS-aware installer
+        # instead of failing inside the build loop
+        if not self._prompt_toolchain():
+            return
         self.checking = True
         project = self.app.project or {}
         cancel_event = threading.Event()
@@ -364,6 +374,60 @@ class SafetyView(tk.Frame):
                 on_event=dlg.emit, cancel=cancel_event, force_clean=force_clean)
 
         self._spawn_build_worker(dlg, run, complete)
+
+    def _prompt_toolchain(self) -> bool:
+        """True when the build may start. When the toolchain doctor reports
+        this machine as not ready, ask the user first: install now (opens
+        the Setup & dependencies window) or try anyway."""
+        try:
+            report = toolchain_doc.detect(db=self.app.db)
+        except Exception:
+            return True  # doctor failure must not block builds
+        if report.get("ready"):
+            return True
+        missing = report.get("missing") or []
+        missing_text = ", ".join(COMPONENT_LABELS.get(m, m) for m in missing) \
+            or "build tools"
+        dlg = tk.Toplevel(self)
+        dlg.title("Toolchain missing")
+        dlg.configure(bg=SURFACE)
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.result = False
+        frame = tk.Frame(dlg, bg=SURFACE, padx=22, pady=16)
+        frame.pack(fill="both", expand=True)
+        tk.Label(frame, text="The ROM cannot compile yet", bg=SURFACE, fg=FG,
+                 font=("DejaVu Sans", 12, "bold")).pack(anchor="w")
+        tk.Label(frame,
+                 text="Detected system: %s\nMissing: %s\n\nThe smart build "
+                      "always runs a real make, so it needs devkitARM + "
+                      "make before it can start."
+                      % (installer.os_description(), missing_text),
+                 bg=SURFACE, fg=MUTED, wraplength=400, justify="left",
+                 font=("DejaVu Sans", 9)).pack(anchor="w", pady=(8, 14))
+        btns = tk.Frame(frame, bg=SURFACE)
+        btns.pack(fill="x")
+
+        def finish(value: bool):
+            dlg.result = value
+            dlg.destroy()
+
+        def install_now():
+            finish(False)
+            self.app.open_toolchain_setup()
+
+        ttk.Button(btns, text="Install now", style="Primary.TButton",
+                   command=install_now).pack(side="left")
+        ttk.Button(btns, text="Try anyway", command=lambda: finish(True)).pack(
+            side="right")
+        ttk.Button(btns, text="Cancel", command=lambda: finish(False)).pack(
+            side="right", padx=(0, 8))
+        dlg.bind("<Escape>", lambda e: finish(False))
+        dlg.geometry("+%d+%d" % (self.winfo_rootx() + 220,
+                                 self.winfo_rooty() + 180))
+        self.wait_window(dlg)
+        return bool(dlg.result)
 
     def on_clean_build(self):
         """F0.3: explicit Rebuild (clean) - make clean + full rebuild."""
@@ -426,8 +490,12 @@ class SafetyView(tk.Frame):
         else:
             text = "Smart build stopped: %s - %d error(s) remain" % (
                 result.get("stop_reason") or "build failed", n_err)
+            log_file = result.get("log_file")
+            if log_file:
+                text += "\nFull build log: %s" % log_file
             self.status_line.configure(text=text, fg=DANGER)
-            self.app.toast("Smart build could not produce a ROM", "error")
+            self.app.toast("Smart build could not produce a ROM - see the "
+                           "progress window and the build log", "error")
         self._render_checks()
         self._refresh_env_line()
         self.app._refresh_topbar()
@@ -589,6 +657,46 @@ class SafetyView(tk.Frame):
         export_row = tk.Frame(wrap, bg=BG)
         export_row.pack(fill="x", pady=(8, 0))
 
+        def _copy_diagnostics():
+            """One-click diagnostics summary: outcome, errors and the full
+            log paths, ready to paste into a bug report."""
+            lines = ["PokeForge smart build %s" % check["created_at"],
+                     "ok=%s errors=%d warnings=%d duration=%dms iterations=%s"
+                     % (check["ok"], len(check["errors"]),
+                        len(check["warnings"]), check["duration_ms"],
+                        check.get("iterations"))]
+            for e in check["errors"][:20]:
+                if isinstance(e, dict):
+                    lines.append("ERROR %s:%s: %s" % (e.get("file", ""),
+                                                       e.get("line", ""),
+                                                       e.get("message", "")))
+                else:
+                    lines.append("ERROR %s" % e)
+            for f in check.get("fixes") or []:
+                lines.append("FIX [%s] %s%s" % (
+                    "applied" if f.get("changed") else "noted",
+                    f.get("fixer", ""), f.get("title", "")))
+            if check.get("log_file"):
+                lines.append("full log: %s" % check["log_file"])
+            lines.append("app log: %s" % applog.default_log_path())
+            self.clipboard_clear()
+            self.clipboard_append("\n".join(lines))
+            self.app.toast("Diagnostics copied to the clipboard", "success")
+
+        ttk.Button(export_row, text="Copy diagnostics",
+                   command=_copy_diagnostics).pack(side="left")
+        if check.get("log_file") and os.path.isfile(check["log_file"]):
+            def _open_full_log():
+                if not applog.open_in_file_manager(check["log_file"]):
+                    self.app.toast("Log file missing: %s" % check["log_file"],
+                                   "error")
+            ttk.Button(export_row, text="Open full build log...",
+                       command=_open_full_log).pack(side="left", padx=(6, 0))
+        if check.get("log_file"):
+            tk.Label(export_row, text="full log: %s" % check["log_file"],
+                     bg=BG, fg=MUTED, font=("DejaVu Sans", 8),
+                     wraplength=560, justify="left").pack(side="left", padx=6)
+
         def _export_log():
             target = filedialog.asksaveasfilename(
                 parent=win, title="Export build log",
@@ -608,8 +716,18 @@ class SafetyView(tk.Frame):
                         f.write("%s [%s] %s\n" % (ev.get("created_at", ""),
                                                   ev.get("stream", ""),
                                                   ev.get("message", "")))
-                    f.write("\n--- stdout ---\n%s\n\n--- stderr ---\n%s\n"
-                            % (check.get("stdout", ""), check.get("stderr", "")))
+                    # prefer the FULL per-build log file (untruncated make
+                    # output) when it still exists on disk
+                    full = ""
+                    if check.get("log_file") and os.path.isfile(check["log_file"]):
+                        full = applog.read_log(check["log_file"],
+                                               max_bytes=8 * 1024 * 1024)
+                    if full:
+                        f.write("\n--- full build log (%s) ---\n%s\n"
+                                % (check["log_file"], full))
+                    else:
+                        f.write("\n--- stdout ---\n%s\n\n--- stderr ---\n%s\n"
+                                % (check.get("stdout", ""), check.get("stderr", "")))
                 self.app.toast("Build log exported", "success")
             except OSError as e:
                 self.app.toast("Export failed: %s" % e, "error")

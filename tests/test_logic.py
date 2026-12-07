@@ -952,7 +952,7 @@ class TestSmartBuildMake(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="pokeforge-bc-")
         self.db = Database(os.path.join(self.tmp, "t.db"))
         self._real_locate = smart_builder._locate_devkitarm
-        smart_builder._locate_devkitarm = lambda: "/usr/fake-devkitarm/bin"
+        smart_builder._locate_devkitarm = lambda db=None: "/usr/fake-devkitarm/bin"
 
     def tearDown(self):
         smart_builder._locate_devkitarm = self._real_locate

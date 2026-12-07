@@ -43,7 +43,7 @@ def main():
     rows = db.list_entities("species", pid)
     db.update_entity("species", rows[1]["id"], {"species_id": rows[0]["species_id"]})
     db.update_entity("species", rows[0]["id"], {"types": ["TYPE_PLASMA"]})
-    result = smart_builder.run_smart_build(db, pid, prefer_make=False)
+    result = smart_builder.run_smart_build(db, pid)
     print("seeded smart build: ok=%s fixes=%s"
           % (result["ok"], [f["fixer"] for f in result["fixes"]]))
     assert result["ok"] and len(result["fixes"]) >= 2

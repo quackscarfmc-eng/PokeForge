@@ -768,7 +768,10 @@ class Database:
         bc_cols = {r["name"] for r in self._query("PRAGMA table_info(build_checks)")}
         for col, decl in (("fixes_json", "TEXT NOT NULL DEFAULT '[]'"),
                           ("build_mode", "TEXT NOT NULL DEFAULT ''"),
-                          ("iterations", "INTEGER NOT NULL DEFAULT 0")):
+                          ("iterations", "INTEGER NOT NULL DEFAULT 0"),
+                          # error-log system: path of the full untruncated
+                          # per-build log file on disk (logs/builds/…)
+                          ("log_file", "TEXT")):
             if col not in bc_cols:
                 self.conn.execute(
                     "ALTER TABLE build_checks ADD COLUMN %s %s" % (col, decl)
@@ -1386,17 +1389,18 @@ class Database:
         fixes: Optional[List[Dict[str, Any]]] = None,
         build_mode: str = "",
         iterations: int = 0,
+        log_file: Optional[str] = None,
     ) -> Dict[str, Any]:
         cid = new_id()
         self.conn.execute(
             "INSERT INTO build_checks(id, project_id, ok, returncode, stdout, stderr,"
             " errors_json, warnings_json, duration_ms, triggered_by, created_at,"
-            " fixes_json, build_mode, iterations)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " fixes_json, build_mode, iterations, log_file)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 cid, project_id, 1 if ok else 0, returncode, stdout, stderr,
                 json.dumps(errors), json.dumps(warnings), duration_ms, triggered_by,
-                now_iso(), json.dumps(fixes or []), build_mode, iterations,
+                now_iso(), json.dumps(fixes or []), build_mode, iterations, log_file,
             ),
         )
         self.conn.commit()

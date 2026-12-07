@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import tkinter as tk
 from tkinter import ttk, filedialog
 from typing import Any, Dict
 
 from ...db import APP_VERSION, default_db_path
+from ...services import applog
 from ...services import projects as project_mgr
-from ..theme import BG, BORDER, DANGER, FG, MUTED, PRIMARY, SURFACE
+from ...services import toolchain as toolchain_doc
+from ..theme import BG, BORDER, DANGER, FG, MUTED, PRIMARY, SUCCESS, SURFACE, WARNING
 from ..widgets import ConfirmDialog, Form, PageHeader
 
 
@@ -31,6 +34,7 @@ class SettingsView(tk.Frame):
                        command=lambda: app.show_view("project_picker")).pack(pady=8,
                                                                              anchor="w",
                                                                              padx=24)
+            self._toolchain_card(self)
             self._app_info_card()
             return
 
@@ -155,10 +159,13 @@ class SettingsView(tk.Frame):
         ]:
             idform.add_spin(label, self.vars[key], 0, 65535)
 
+        # toolchain (works with or without a project)
+        self._toolchain_card(wrap, row=2)
+
         # danger zone
         danger = tk.Frame(wrap, bg="#1c1214", highlightthickness=1,
                           highlightbackground="#5f2222")
-        danger.grid(row=2, column=0, sticky="nsew")
+        danger.grid(row=3, column=0, sticky="nsew")
         tk.Label(danger, text="(!) Danger zone", bg="#1c1214", fg=DANGER,
                  font=("DejaVu Sans", 11, "bold")).pack(anchor="w", padx=14, pady=(10, 2))
         tk.Label(danger, text="Permanently delete this project and all its custom "
@@ -171,6 +178,121 @@ class SettingsView(tk.Frame):
         self._app_info_card()
 
     # ------------------------------------------------------------------
+
+    def _toolchain_card(self, parent, row: int = None):
+        """devkitPro toolchain manager: detection status, custom path and a
+        live test. This is the guaranteed way to point PokeForge at a
+        devkitARM installed anywhere, so the smart build can produce a
+        real ROM (env vars alone are not enough when the app is launched
+        from a desktop launcher that does not source ~/.profile)."""
+        card = tk.Frame(parent, bg=SURFACE, highlightthickness=1,
+                        highlightbackground=BORDER)
+        if row is not None and hasattr(parent, "grid"):
+            card.grid(row=row, column=0, sticky="nsew", pady=(0, 10))
+        else:
+            card.pack(fill="x", padx=24, pady=(0, 10))
+        tk.Label(card, text="Toolchain (devkitPro)", bg=SURFACE, fg=FG,
+                 font=("DejaVu Sans", 11, "bold")).pack(anchor="w", padx=14, pady=(10, 2))
+        tk.Label(card, text="Needed by the smart build to compile a real ROM. "
+                            "Auto-detected from DEVKITPRO, standard locations, PATH "
+                            "and a filesystem scan; set a path below to override.",
+                 bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 8),
+                 wraplength=640, justify="left").pack(anchor="w", padx=14, pady=(0, 6))
+
+        self.tc_status = tk.Label(card, text="", bg=SURFACE, fg=MUTED,
+                                  font=("DejaVu Sans", 9, "bold"), wraplength=640,
+                                  justify="left")
+        self.tc_status.pack(anchor="w", padx=14, pady=(0, 6))
+
+        row_frame = tk.Frame(card, bg=SURFACE)
+        row_frame.pack(fill="x", padx=14, pady=(0, 4))
+        tk.Label(row_frame, text="devkitPro folder (contains devkitARM/)", bg=SURFACE,
+                 fg=MUTED, font=("DejaVu Sans", 9, "bold")).pack(anchor="w")
+        entry_row = tk.Frame(row_frame, bg=SURFACE)
+        entry_row.pack(fill="x")
+        saved = (self.app.db.get_setting("toolchain_path") or "")
+        self.tc_var = tk.StringVar(value=saved)
+        ttk.Entry(entry_row, textvariable=self.tc_var, width=64).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(entry_row, text="Browse...",
+                   command=self._browse_toolchain).pack(side="left", padx=(6, 0))
+        ttk.Button(entry_row, text="Detect now",
+                   command=self._detect_toolchain).pack(side="left", padx=(6, 0))
+        ttk.Button(entry_row, text="Test",
+                   command=self._test_toolchain).pack(side="left", padx=(6, 0))
+        ttk.Button(entry_row, text="Install missing dependencies...",
+                   command=self._open_installer).pack(side="left", padx=(6, 0))
+        ttk.Button(row_frame, text="Clear custom path",
+                   command=self._clear_toolchain).pack(anchor="e", pady=(4, 8))
+        self._refresh_toolchain_status()
+
+    def _refresh_toolchain_status(self):
+        report = toolchain_doc.detect(db=self.app.db, refresh=True)
+        toolchain_doc.save_report(self.app.db, report)
+        if report.get("ready"):
+            self.tc_status.configure(
+                text="OK  %s" % toolchain_doc.report_summary(report), fg=SUCCESS)
+        else:
+            problems = "\n".join(" - %s" % p for p in report.get("problems") or [])
+            self.tc_status.configure(
+                text="Missing toolchain:\n%s\n(Install missing dependencies "
+                     "detects your OS and installs everything automatically.)"
+                     % problems, fg=DANGER)
+
+    def _open_installer(self):
+        """OS-aware installer: detects the operating system and offers to
+        install make/git/python3/devkitARM with the correct commands."""
+        from ..toolchain_setup import ToolchainSetupWindow
+        ToolchainSetupWindow.open(self.app)
+
+    def _browse_toolchain(self):
+        picked = filedialog.askdirectory(
+            parent=self, title="Choose your devkitPro folder "
+                               "(it must contain devkitARM/) - e.g. /opt/devkitpro")
+        if not picked:
+            return
+        if not toolchain_doc.set_toolchain_path(self.app.db, picked):
+            self.app.toast("Not a devkitPro folder (no devkitARM/bin/"
+                           "arm-none-eabi-gcc inside)", "error")
+            return
+        self.tc_var.set(os.path.abspath(picked))
+        self.app.toast("Toolchain path saved", "success")
+        self._refresh_toolchain_status()
+
+    def _clear_toolchain(self):
+        toolchain_doc.set_toolchain_path(self.app.db, None)
+        self.tc_var.set("")
+        self.app.toast("Custom toolchain path cleared - using auto-detection",
+                       "info")
+        self._refresh_toolchain_status()
+
+    def _detect_toolchain(self):
+        self._refresh_toolchain_status()
+        report = toolchain_doc.load_report(self.app.db) or {}
+        if report.get("ready"):
+            self.app.toast("Found: %s" % toolchain_doc.report_summary(report),
+                           "success")
+        else:
+            self.app.toast("devkitARM still not found - see the status above", "warning")
+
+    def _test_toolchain(self):
+        """Run arm-none-eabi-gcc --version from the discovered toolchain."""
+        bin_dir = toolchain_doc.locate_devkitarm_bin(db=self.app.db, refresh=True)
+        if not bin_dir:
+            self.app.toast("No toolchain found to test", "error")
+            return
+        gcc = os.path.join(bin_dir, "arm-none-eabi-gcc")
+        try:
+            proc = subprocess.run([gcc, "--version"], capture_output=True,
+                                  text=True, timeout=30)
+            first = (proc.stdout or proc.stderr or "").splitlines()
+            if proc.returncode == 0 and first:
+                self.app.toast("Toolchain works: %s" % first[0][:70], "success")
+            else:
+                self.app.toast("arm-none-eabi-gcc failed (exit %d)" % proc.returncode,
+                               "error")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.app.toast("Could not run arm-none-eabi-gcc: %s" % e, "error")
 
     def _browse_path(self):
         d = filedialog.askdirectory(parent=self, title="Choose pokeemerald-expansion checkout")
@@ -264,6 +386,34 @@ class SettingsView(tk.Frame):
                  font=("DejaVu Sans", 11, "bold")).pack(anchor="w", padx=14, pady=(10, 2))
         info = ("PokéForge Desktop %s — native Python/Tkinter port of "
                 "quackscarfmc-eng/PokeForge for pokeemerald-expansion.\n"
-                "Database: %s" % (APP_VERSION, default_db_path()))
+                "Database: %s\nError log: %s (rotating; one full log per "
+                "smart build in %s)"
+                % (APP_VERSION, default_db_path(), applog.default_log_path(),
+                   applog.builds_log_dir()))
         tk.Label(card, text=info, bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 8),
-                 justify="left", wraplength=700).pack(anchor="w", padx=14, pady=(0, 12))
+                 justify="left", wraplength=700).pack(anchor="w", padx=14, pady=(0, 6))
+        btns = tk.Frame(card, bg=SURFACE)
+        btns.pack(anchor="w", padx=14, pady=(0, 12))
+        ttk.Button(btns, text="Open logs folder",
+                   command=self._open_logs).pack(side="left")
+        ttk.Button(btns, text="View app log...",
+                   command=self._view_app_log).pack(side="left", padx=(6, 0))
+
+    def _open_logs(self):
+        if not applog.open_in_file_manager(applog.default_log_dir()):
+            self.app.toast("Could not open the logs folder: %s"
+                           % applog.default_log_dir(), "error")
+
+    def _view_app_log(self):
+        win = tk.Toplevel(self)
+        win.title("PokeForge application log")
+        win.configure(bg=BG)
+        win.geometry("780x520")
+        text = tk.Text(win, bg="#101318", fg="#d8dee9",
+                       font=("DejaVu Sans Mono", 8), relief="flat", wrap="none")
+        ysb = ttk.Scrollbar(win, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=ysb.set)
+        text.pack(side="left", fill="both", expand=True)
+        ysb.pack(side="right", fill="y")
+        text.insert("1.0", applog.read_recent_app_log() or "(log is empty)")
+        text.configure(state="disabled")

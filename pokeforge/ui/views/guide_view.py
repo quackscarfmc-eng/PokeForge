@@ -33,9 +33,11 @@ SECTIONS = [
     ]),
     ("Toolchain (one-time setup)", [
         "A real ROM build needs devkitPro's devkitARM (arm-none-eabi-gcc).",
-        "The toolchain doctor in Build & Safety detects your install, reports the",
-        "gcc/make versions, and prints a step-by-step install checklist when",
-        "something is missing. Set DEVKITPRO and DEVKITARM, then build again.",
+        "PokeForge detects your operating system and offers to install every",
+        "missing tool automatically (Setup & dependencies window - also in",
+        "Settings -> Toolchain). If you prefer manual setup: set DEVKITPRO",
+        "and DEVKITARM, or point Settings -> Toolchain at the folder that",
+        "contains devkitARM/, then build again.",
     ]),
     ("Sprites and forms", [
         "The Sprite Studio imports real art for custom species: front/back",

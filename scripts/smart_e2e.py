@@ -55,14 +55,10 @@ def log(msg):
 
 
 def make_env():
-    env = dict(os.environ)
-    dkp = os.environ.get("DEVKITPRO") or "/home/z/my-project/toolchain/root/opt/devkitpro"
-    env["DEVKITPRO"] = dkp
-    env["DEVKITARM"] = os.path.join(dkp, "devkitARM")
-    env["PATH"] = (os.path.join(dkp, "devkitARM", "bin") + os.pathsep
-                   + os.path.join(dkp, "tools", "bin") + os.pathsep
-                   + env.get("PATH", ""))
-    return env
+    # the app's own tiered discovery (env, Settings, standard roots, PATH,
+    # filesystem scan) - no hardcoded fallback paths anymore
+    from pokeforge.services import toolchain
+    return toolchain.make_env()
 
 
 def phase_warm():

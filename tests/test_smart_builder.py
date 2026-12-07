@@ -83,7 +83,7 @@ class SmartBuilderBase(unittest.TestCase):
         # devkitARM being installed. Stub the locator for the whole suite
         # (individual tests may override it again).
         self._real_locate = smart_builder._locate_devkitarm
-        smart_builder._locate_devkitarm = lambda: "/usr/fake-devkitarm/bin"
+        smart_builder._locate_devkitarm = lambda db=None: "/usr/fake-devkitarm/bin"
 
     def tearDown(self):
         smart_builder._locate_devkitarm = self._real_locate
@@ -150,7 +150,7 @@ class TestPreflight(unittest.TestCase):
         checkout = make_mini_checkout(os.path.join(self.tmp, "expansion"))
         self.db.update_project(p["id"], {"base_path": checkout})
         locate = smart_builder._locate_devkitarm
-        smart_builder._locate_devkitarm = lambda: None
+        smart_builder._locate_devkitarm = lambda db=None: None
         try:
             result = smart_builder.run_smart_build(self.db, p["id"])
         finally:
@@ -310,7 +310,7 @@ class TestMakeModeFake(SmartBuilderBase):
         pid, checkout = self._make_project(with_checkout=True)
         apply_engine.resync_all_files(self.db, pid)
         locate = smart_builder._locate_devkitarm
-        smart_builder._locate_devkitarm = lambda: None
+        smart_builder._locate_devkitarm = lambda db=None: None
         try:
             result = smart_builder.run_smart_build(
                 self.db, pid,

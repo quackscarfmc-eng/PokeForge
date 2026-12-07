@@ -10,6 +10,13 @@ import sys
 
 
 def main() -> int:
+    # error-log system FIRST: everything after this line (DB open, UI
+    # construction, builds) is captured into the rotating app log
+    from pokeforge.services import applog
+    log_path = applog.setup()
+    applog.install_excepthooks()
+    applog.logger().info("PokeForge starting (log: %s)", log_path)
+
     try:
         import tkinter
     except ImportError:
@@ -25,6 +32,7 @@ def main() -> int:
     app = PokeForgeApp(db=db)
     app.mainloop()
     db.close()
+    applog.logger().info("PokeForge closed cleanly")
     return 0
 
 
