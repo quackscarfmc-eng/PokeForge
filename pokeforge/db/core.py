@@ -1,0 +1,182 @@
+# PokeForge — data layer (SQLite): connections, settings, schema migration
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+from typing import Any, Dict, List, Optional, Tuple
+
+from .records import default_db_path
+from .schema import SCHEMA_SQL, SCHEMA_VERSION
+
+
+class DatabaseCore:
+    """Connection management shared by every repository mixin: each thread
+    transparently gets its own connection (WAL mode keeps them concurrent).
+    Composed into pokeforge.db.Database together with the repository mixins."""
+
+    def __init__(self, path: Optional[str] = None):
+        self.path = path or default_db_path()
+        self._lock = threading.Lock()
+        self._local = threading.local()
+        self._registry: List[Tuple[int, sqlite3.Connection]] = []
+        self._closed = False
+        self._journaling = False  # suppresses journaling during undo replay
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        # bootstrap the schema once, on the creating thread's connection
+        conn = self._new_conn()
+        conn.executescript(SCHEMA_SQL)
+        self._migrate()
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
+        conn.commit()
+
+    @property
+    def _is_memory(self) -> bool:
+        return self.path in (":memory:", "")
+
+    def _new_conn(self) -> sqlite3.Connection:
+        """Open (and register) a connection for the CURRENT thread."""
+        if self._is_memory:
+            # One shared connection for :memory: (used by tests): there is no
+            # file to reopen, so threads must share it.
+            conn = sqlite3.connect(":memory:", check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            with self._lock:
+                self._local.conn = conn
+                self._registry.append((threading.get_ident(), conn))
+            return conn
+        conn = sqlite3.connect(self.path)  # thread-local by default
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        with self._lock:
+            self._local.conn = conn
+            self._registry.append((threading.get_ident(), conn))
+            self._prune_locked()
+        return conn
+
+    def _prune_locked(self) -> None:
+        """Drop connections owned by threads that have exited (caller holds
+        the lock). Their handles are simply released - GC closes them."""
+        alive = {t.ident for t in threading.enumerate()}
+        keep: List[Tuple[int, sqlite3.Connection]] = []
+        for ident, conn in self._registry:
+            if ident == threading.get_ident() or ident in alive:
+                keep.append((ident, conn))
+        self._registry = keep
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """The calling thread's connection (created on first use)."""
+        if self._closed:
+            raise sqlite3.ProgrammingError("database is closed")
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._new_conn()
+        return conn
+
+    def close(self) -> None:
+        """Close every open connection. Only connections owned by live
+        threads can be closed here; the rest are dropped for GC."""
+        with self._lock:
+            registry = list(self._registry)
+            self._registry = []
+            self._closed = True
+        for _ident, conn in registry:
+            try:
+                conn.close()
+            except sqlite3.ProgrammingError:
+                # belongs to another (live) thread - let GC reclaim it
+                pass
+
+    def close_thread_connection(self) -> None:
+        """Close the calling thread's connection (worker threads can call
+        this when they finish to release file handles promptly).
+
+        IMPORTANT: never replace self._local here - threading.local() is
+        shared by all threads, so a replacement would silently detach every
+        OTHER thread's cached connection. An orphaned connection that holds
+        an open write transaction would then deadlock all writers until
+        garbage collection. Only this thread's slot is cleared."""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.ProgrammingError:
+                pass
+            self._local.conn = None  # clears ONLY this thread's slot
+        with self._lock:
+            ident = threading.get_ident()
+            self._registry = [(i, c) for (i, c) in self._registry if i != ident]
+
+    def _migrate(self) -> None:
+        """Idempotent migrations for databases created by older versions."""
+        cols = {r["name"] for r in self._query("PRAGMA table_info(projects)")}
+        if "starter_area_distribution" not in cols:
+            self.conn.execute(
+                "ALTER TABLE projects ADD COLUMN starter_area_distribution "
+                "INTEGER NOT NULL DEFAULT 1"
+            )
+            self.conn.commit()
+        move_cols = {r["name"] for r in self._query("PRAGMA table_info(moves)")}
+        if "additional_effects" not in move_cols:
+            self.conn.execute("ALTER TABLE moves ADD COLUMN additional_effects TEXT")
+            self.conn.commit()
+        # smart builder: auto-fix audit trail on build checks
+        bc_cols = {r["name"] for r in self._query("PRAGMA table_info(build_checks)")}
+        for col, decl in (("fixes_json", "TEXT NOT NULL DEFAULT '[]'"),
+                          ("build_mode", "TEXT NOT NULL DEFAULT ''"),
+                          ("iterations", "INTEGER NOT NULL DEFAULT 0"),
+                          # error-log system: path of the full untruncated
+                          # per-build log file on disk (logs/builds/…)
+                          ("log_file", "TEXT")):
+            if col not in bc_cols:
+                self.conn.execute(
+                    "ALTER TABLE build_checks ADD COLUMN %s %s" % (col, decl)
+                )
+                self.conn.commit()
+        # roadmap P0-P4: project columns (emulator launcher F3.1, incremental
+        # build control F0.3) - additive, safe on every old database
+        for col, decl in (("emulator_path", "TEXT"),
+                          ("last_build_ok", "INTEGER"),
+                          ("last_build_at", "TEXT"),
+                          ("last_build_duration_ms", "INTEGER")):
+            if col not in cols:
+                self.conn.execute("ALTER TABLE projects ADD COLUMN %s %s" % (col, decl))
+        self.conn.commit()
+        # F1.1 sprite import: per-species icon palette index
+        sp_cols = {r["name"] for r in self._query("PRAGMA table_info(species)")}
+        if "icon_pal_index" not in sp_cols:
+            self.conn.execute("ALTER TABLE species ADD COLUMN icon_pal_index INTEGER")
+            self.conn.commit()
+        # schema v3 tables (build_events, effects_cache, forms, graphics_assets,
+        # config_options, project_config_values, map_index, entity_journal) are
+        # CREATE TABLE IF NOT EXISTS inside SCHEMA_SQL - re-run the script so a
+        # database created by schema v2 gains them in place
+        self.conn.executescript(SCHEMA_SQL)
+
+    def _query(self, sql: str, params: Any = ()) -> List[Dict[str, Any]]:
+        cur = self.conn.execute(sql, params)
+        return [dict(r) for r in cur.fetchall()]
+
+    def _query_one(self, sql: str, params: Any = ()) -> Optional[Dict[str, Any]]:
+        cur = self.conn.execute(sql, params)
+        r = cur.fetchone()
+        return dict(r) if r else None
+
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        row = self._query_one("SELECT value FROM meta WHERE key = ?", (key,))
+        return row["value"] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        self.conn.commit()
