@@ -15,24 +15,36 @@ class CatalogMixin:
 
     def replace_effects(self, project_id: str, kind: str,
                         rows: List[Dict[str, Any]]) -> int:
-        """Re-index one catalog kind (moves/abilities/items hold-effects)."""
+        """Re-index one catalog kind (moves/abilities/items hold-effects).
+
+        PF-019: rows may carry a `condition` — the #if/#ifdef expression that
+        guards the effect in the checkout — so callers can tell the user an
+        effect is conditionally compiled."""
         self.conn.execute("DELETE FROM effects_cache WHERE project_id = ? AND kind = ?",
                           (project_id, kind))
         ts = now_iso()
         for r in rows:
             self.conn.execute(
                 "INSERT INTO effects_cache(project_id, kind, constant, description,"
-                " source_file, source_line, indexed_at) VALUES(?,?,?,?,?,?,?)",
+                " source_file, source_line, condition, indexed_at) VALUES(?,?,?,?,?,?,?,?)",
                 (project_id, kind, r["constant"], r.get("description"),
-                 r.get("source_file"), r.get("source_line"), ts),
+                 r.get("source_file"), r.get("source_line"), r.get("condition"), ts),
             )
-        self.conn.commit()
+        self._commit()
         return len(rows)
 
     def list_effects(self, project_id: str, kind: str) -> List[Dict[str, Any]]:
-        return self._query(
+        rows = self._query(
             "SELECT * FROM effects_cache WHERE project_id = ? AND kind = ?"
             " ORDER BY constant", (project_id, kind))
+        return rows
+
+    def effect_condition(self, project_id: str, kind: str,
+                         constant: str) -> Optional[str]:
+        row = self._query_one(
+            "SELECT condition FROM effects_cache WHERE project_id = ? AND kind = ?"
+            " AND constant = ? LIMIT 1", (project_id, kind, constant))
+        return (row or {}).get("condition") or None
 
     def effect_known(self, project_id: str, kind: str, constant: str) -> bool:
         return self._query_one(
@@ -50,7 +62,13 @@ class CatalogMixin:
             " form_index", (project_id,))
 
     def get_form(self, form_id: str) -> Optional[Dict[str, Any]]:
-        return self._query_one("SELECT * FROM forms WHERE id = ?", (form_id,))
+        row = self._query_one("SELECT * FROM forms WHERE id = ?", (form_id,))
+        if row:
+            try:
+                row["transformation"] = json.loads(row.get("transformation_json") or "null")
+            except ValueError:
+                row["transformation"] = None
+        return row
 
     def create_form(self, project_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
         fid = data.get("id") or new_id()
@@ -58,15 +76,18 @@ class CatalogMixin:
         self.conn.execute(
             "INSERT INTO forms(id, project_id, species_constant, form_index,"
             " constant, form_name, stats_json, types_json, abilities_json,"
-            " graphics_prefix, template, created_at, updated_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " graphics_prefix, template, trigger_item, transformation_json,"
+            " created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (fid, project_id, data["species_constant"], int(data.get("form_index", 1)),
              data["constant"], data.get("form_name"),
              json.dumps(data.get("stats") or {}), json.dumps(data.get("types") or []),
              json.dumps(data.get("abilities") or []), data.get("graphics_prefix"),
-             data.get("template"), ts, ts),
+             data.get("template"), data.get("trigger_item") or "",
+             json.dumps(data.get("transformation")) if data.get("transformation") else None,
+             ts, ts),
         )
-        self.conn.commit()
+        self._commit()
         return self.get_form(fid)
 
     def update_form(self, form_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -76,24 +97,26 @@ class CatalogMixin:
         sets, params = ["updated_at = ?"], [now_iso()]
         mapping = {"species_constant": "species_constant", "form_index": "form_index",
                    "constant": "constant", "form_name": "form_name",
-                   "graphics_prefix": "graphics_prefix", "template": "template"}
+                   "graphics_prefix": "graphics_prefix", "template": "template",
+                   "trigger_item": "trigger_item"}
         for key, col in mapping.items():
             if key in data:
                 sets.append("%s = ?" % col)
                 params.append(data[key])
         for key, col in (("stats", "stats_json"), ("types", "types_json"),
-                         ("abilities", "abilities_json")):
+                         ("abilities", "abilities_json"),
+                         ("transformation", "transformation_json")):
             if key in data:
                 sets.append("%s = ?" % col)
-                params.append(json.dumps(data[key]))
+                params.append(json.dumps(data[key]) if data[key] is not None else None)
         params.append(form_id)
         self.conn.execute("UPDATE forms SET %s WHERE id = ?" % ", ".join(sets), params)
-        self.conn.commit()
+        self._commit()
         return self.get_form(form_id)
 
     def delete_form(self, form_id: str) -> None:
         self.conn.execute("DELETE FROM forms WHERE id = ?", (form_id,))
-        self.conn.commit()
+        self._commit()
 
     def find_form_by_constant(self, project_id: str, constant: str) -> Optional[Dict[str, Any]]:
         return self._query_one(
@@ -115,7 +138,7 @@ class CatalogMixin:
             (new_id(), project_id, entity_kind, entity_constant, slot, source_path,
              json.dumps(palette) if palette else None, checksum, now_iso()),
         )
-        self.conn.commit()
+        self._commit()
 
     def list_graphics_assets(self, project_id: str, entity_kind: str,
                              entity_constant: str) -> List[Dict[str, Any]]:
@@ -137,10 +160,13 @@ class CatalogMixin:
         for r in rows:
             self.conn.execute(
                 "INSERT INTO config_options(project_id, header, name, default_value,"
-                " description, indexed_at) VALUES(?,?,?,?,?,?)",
+                " description, is_conditional, condition, unsupported,"
+                " unsupported_reason, indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (project_id, r["header"], r["name"], r.get("default_value"),
-                 r.get("description"), ts))
-        self.conn.commit()
+                 r.get("description"),
+                 1 if r.get("is_conditional") else 0, r.get("condition"),
+                 1 if r.get("unsupported") else 0, r.get("unsupported_reason"), ts))
+        self._commit()
         return len(rows)
 
     def list_config_options(self, project_id: str) -> List[Dict[str, Any]]:
@@ -157,7 +183,7 @@ class CatalogMixin:
             "INSERT INTO project_config_values(project_id, header, name, value,"
             " updated_at) VALUES(?,?,?,?,?)",
             (project_id, header, name, value, now_iso()))
-        self.conn.commit()
+        self._commit()
 
     def list_config_values(self, project_id: str) -> List[Dict[str, Any]]:
         return self._query(
@@ -172,7 +198,7 @@ class CatalogMixin:
         else:
             self.conn.execute(
                 "DELETE FROM project_config_values WHERE project_id = ?", (project_id,))
-        self.conn.commit()
+        self._commit()
 
     def replace_map_index(self, project_id: str, rows: List[Dict[str, Any]]) -> int:
         self.conn.execute("DELETE FROM map_index WHERE project_id = ?", (project_id,))
@@ -180,10 +206,11 @@ class CatalogMixin:
         for r in rows:
             self.conn.execute(
                 "INSERT INTO map_index(project_id, map_label, map_name, section,"
-                " source_path, indexed_at) VALUES(?,?,?,?,?,?)",
+                " source_path, status, error, indexed_at) VALUES(?,?,?,?,?,?,?,?)",
                 (project_id, r["map_label"], r.get("map_name"), r.get("section"),
-                 r.get("source_path"), ts))
-        self.conn.commit()
+                 r.get("source_path"), r.get("status") or "ok",
+                 r.get("error"), ts))
+        self._commit()
         return len(rows)
 
     def list_maps(self, project_id: str) -> List[Dict[str, Any]]:

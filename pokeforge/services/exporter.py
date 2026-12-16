@@ -199,8 +199,26 @@ def export_data_bundle(db: Database, project_id: str) -> Dict[str, Any]:
             "statuses": [row_to_camel("statuses", s) for s in db.list_entities("statuses", project_id)],
             "encounters": db.list_entities("encounters", project_id),
             "trainers": db.list_entities("trainers", project_id),
+            # PF-031: the bundle is now COMPLETE — forms, graphics asset
+            # records, config values and mechanics graphs travel with it
+            "forms": db.list_forms(project_id),
+            "graphics_assets": _all_assets(db, project_id),
+            "config_values": db.list_config_values(project_id),
+            "mechanics": db.list_mechanics(project_id),
         },
     }
+
+
+def _all_assets(db: Database, project_id: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for row in db._query(
+            "SELECT * FROM graphics_assets WHERE project_id = ?", (project_id,)):
+        try:
+            row["palette"] = json.loads(row.pop("palette_json") or "null")
+        except ValueError:
+            row["palette"] = None
+        out.append(row)
+    return out
 
 
 def _species_bundle_dict(s: Dict[str, Any]) -> Dict[str, Any]:
@@ -230,7 +248,8 @@ def import_data_bundle(
     if replace:
         db.create_backup(project_id, "Auto-backup before bundle import")
         for table in ["species", "moves", "types", "abilities", "items", "statuses",
-                      "encounters", "trainers"]:
+                      "encounters", "trainers", "forms", "graphics_assets",
+                      "project_config_values", "mechanics"]:
             db.conn.execute("DELETE FROM %s WHERE project_id = ?" % table, (project_id,))
         db.conn.commit()
 
@@ -243,7 +262,86 @@ def import_data_bundle(
         counters[entity] = _import_simple_records(db, project_id, entity, data.get(entity, []))
     counters["encounters"] = _import_encounter_records(db, project_id, data.get("encounters", []))
     counters["trainers"] = _import_trainer_records(db, project_id, data.get("trainers", []))
+    # PF-031: forms / config values / mechanics / asset records import with
+    # the same skip-on-conflict rule (re-apply after import regenerates files)
+    counters["forms"] = _import_forms(db, project_id, data.get("forms", []))
+    counters["config"] = _import_config_values(db, project_id, data.get("config_values", []))
+    counters["mechanics"] = _import_mechanics(db, project_id, data.get("mechanics", []))
+    counters["assets"] = _import_assets(db, project_id, data.get("graphics_assets", []))
     return counters
+
+
+def _import_forms(db: Database, project_id: str,
+                  records: List[Dict[str, Any]]) -> Tuple[int, int]:
+    imported, skipped = 0, 0
+    for f in records:
+        try:
+            if db.find_form_by_constant(project_id, f.get("constant") or ""):
+                skipped += 1
+                continue
+            db.create_form(project_id, {
+                "species_constant": f.get("species_constant"),
+                "form_index": int(f.get("form_index") or 1),
+                "constant": f.get("constant"),
+                "form_name": f.get("form_name"),
+                "stats": f.get("stats") or f.get("stats_json") or {},
+                "types": f.get("types") or [],
+                "abilities": f.get("abilities") or [],
+                "graphics_prefix": f.get("graphics_prefix"),
+                "template": f.get("template"),
+                "trigger_item": f.get("trigger_item") or "",
+            })
+            imported += 1
+        except Exception:
+            skipped += 1
+    return imported, skipped
+
+
+def _import_config_values(db: Database, project_id: str,
+                          records: List[Dict[str, Any]]) -> Tuple[int, int]:
+    imported, skipped = 0, 0
+    for r in records:
+        if not r.get("header") or not r.get("name"):
+            skipped += 1
+            continue
+        db.set_config_value(project_id, r["header"], r["name"], r.get("value") or "")
+        imported += 1
+    return imported, skipped
+
+
+def _import_mechanics(db: Database, project_id: str,
+                      records: List[Dict[str, Any]]) -> Tuple[int, int]:
+    imported, skipped = 0, 0
+    for m in records:
+        try:
+            db.save_mechanic(project_id, m.get("kind") or "move_effect",
+                             m.get("entity_constant") or "",
+                             m.get("graph") or {"nodes": []},
+                             generated_script=m.get("generated_script") or "")
+            imported += 1
+        except Exception:
+            skipped += 1
+    return imported, skipped
+
+
+def _import_assets(db: Database, project_id: str,
+                   records: List[Dict[str, Any]]) -> Tuple[int, int]:
+    imported, skipped = 0, 0
+    for a in records:
+        try:
+            palette = a.get("palette") or a.get("palette_json")
+            if isinstance(palette, str):
+                palette = json.loads(palette or "null")
+            db.record_graphics_asset(
+                project_id, a.get("entity_kind") or "species",
+                a.get("entity_constant") or "", a.get("slot") or "",
+                source_path=a.get("source_path") or "",
+                palette=palette,
+                checksum=a.get("checksum") or "")
+            imported += 1
+        except Exception:
+            skipped += 1
+    return imported, skipped
 
 
 def _import_species_records(db: Database, project_id: str, records: List[Dict[str, Any]]) -> Tuple[int, int]:

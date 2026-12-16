@@ -397,6 +397,24 @@ MAKE_FIXERS: List[_Fixer] = [
 ]
 
 
+def _quarantine_broken_file(path: str) -> str:
+    """PF-005: preserve a copy of a broken checkout file instead of letting
+    any repair destroy it. The copy lands next to the original with a
+    .pokeforge-broken-<stamp> suffix; the original is left untouched."""
+    import time as _time
+    stamp = _time.strftime("%Y%m%d-%H%M%S")
+    dest = "%s.pokeforge-broken-%s" % (path, stamp)
+    n = 1
+    while os.path.exists(dest):
+        dest = "%s.pokeforge-broken-%s-%d" % (path, stamp, n)
+        n += 1
+    try:
+        shutil.copy2(path, dest)
+    except OSError:
+        return path
+    return dest
+
+
 class SmartBuilder:
     """Diagnose -> fix -> rebuild loop that produces a real ROM.
 
@@ -416,6 +434,7 @@ class SmartBuilder:
         cancel: Optional["threading.Event"] = None,
         require_toolchain: bool = True,
         force_clean: bool = False,
+        repair_policy: Optional[str] = None,
     ):
         self.db = db
         self.project_id = project_id
@@ -429,6 +448,9 @@ class SmartBuilder:
         # F0.3: "Rebuild (clean)" forces make clean + full rebuild, skipping
         # the incremental up-to-date shortcut
         self.force_clean = force_clean
+        # PF-006 repair policy: None -> the project's stored setting
+        # ("report" by default: safe fixes only, everything else reported)
+        self.repair_policy = repair_policy
         # F0.5: every emitted event is buffered here and persisted into
         # build_events once the final check row exists
         self._journal: List[Tuple[str, str]] = []
@@ -552,36 +574,32 @@ class SmartBuilder:
                 "Stripped unbalanced marker blocks (%s) and re-applied "
                 "every patch from the database." % ", ".join(stripped),
                 files=files, changed=True))
-        # 5. wild encounters JSON sanity
+        # 5. wild encounters JSON sanity (PF-005/PF-006 rework: NEVER a
+        #    destructive `git checkout --` — the broken file may hold the
+        #    user's only copy of hand-authored encounter edits)
         wej = os.path.join(ctx.base_path, "src/data/wild_encounters.json")
         if os.path.isfile(wej):
             try:
                 with open(wej, "r", encoding="utf-8") as f:
                     json.load(f)
-            except (ValueError, OSError):
-                ok = False
-                if os.path.isdir(os.path.join(ctx.base_path, ".git")):
-                    proc = subprocess.run(
-                        ["git", "checkout", "--", "src/data/wild_encounters.json"],
-                        cwd=ctx.base_path, capture_output=True, text=True,
-                        timeout=60)
-                    ok = proc.returncode == 0
-                if ok:
-                    res = apply_engine.resync_all_files(ctx.db, ctx.project_id)
-                    ctx.record(_mkfix(
-                        "json-integrity", "Restored wild_encounters.json",
-                        "The file was not valid JSON; restored the upstream "
-                        "copy from git and re-merged all encounter data.",
-                        files=[f["path"] for f in res.get("files") or []],
-                        changed=True))
-                else:
-                    ctx.record(_mkfix(
-                        "json-integrity", "wild_encounters.json is broken",
-                        "Not valid JSON and the upstream copy could not be "
-                        "restored from git.", changed=False,
-                        guidance="Restore src/data/wild_encounters.json "
-                                 "manually (git checkout -- src/data/"
-                                 "wild_encounters.json) and re-run."))
+            except (ValueError, OSError) as e:
+                quarantined = _quarantine_broken_file(wej)
+                ctx.record(_mkfix(
+                    "json-integrity", "wild_encounters.json is broken",
+                    "The file is not valid JSON (%s) and the smart build will "
+                    "not repair it by force: it may contain hand-authored "
+                    "edits that no other copy has." % e,
+                    changed=False, classification="lossy",
+                    guidance=("Kept your file and preserved a copy at:\n  %s\n"
+                              "Options:\n"
+                              "  1. Fix the JSON by hand (a stray comma or "
+                              "bracket is the usual cause) and re-run.\n"
+                              "  2. If the copy is truly unwanted, replace "
+                              "src/data/wild_encounters.json with a valid "
+                              "encounter file and re-run; the smart builder "
+                              "will re-merge every PokeForge encounter row "
+                              "from the database.") % quarantined))
+                return False  # diagnostics-first: stop, never destroy
         # 6. proactive data repair (fixer pack #1, F0.4): repair everything
         #    that WOULD break the make before ever invoking the compiler
         self._progress(4, "Repairing project data (pre-build checks)")
@@ -635,7 +653,10 @@ class SmartBuilder:
         if not project:
             raise KeyError("Project not found")
         base_path = project.get("base_path")
-        ctx = _Ctx(self.db, self.project_id, project, base_path, self.emit)
+        ctx = _Ctx(self.db, self.project_id, project, base_path, self.emit,
+                    repair_policy=self.repair_policy if self.repair_policy is not None
+                    else (self.db.get_setting("repair_policy:%s" % self.project_id)
+                          or "report"))
 
         # error-log system: every event and every make line of THIS run is
         # teed into a full (untruncated) per-build log file on disk; the
@@ -650,7 +671,15 @@ class SmartBuilder:
         # build AND the ROM is still there -> report up-to-date in seconds
         if not self.force_clean and \
                 incremental.is_up_to_date(self.db, self.project_id, base_path):
-            rom = verify_rom(base_path) if base_path else {"found": False}
+            # PF-028: the ROM of an up-to-date build IS the recorded artifact
+            artifact = self.db.latest_artifact(self.project_id)
+            rom = ({"found": True, "path": artifact["rom_path"],
+                    "size": artifact.get("rom_size") or 0,
+                    "title": (artifact.get("validation") or {}).get("title", ""),
+                    "code": (artifact.get("validation") or {}).get("code", ""),
+                    "artifact": True}
+                   if artifact else (verify_rom(base_path) if base_path
+                                    else {"found": False}))
             self._progress(100, "Up to date")
             self.emit("note", text="no data or checkout changes since the last "
                                    "successful build - skipping the compile")
@@ -758,7 +787,8 @@ class SmartBuilder:
         # -- verify ROM / final state
         if not cancelled:
             self._progress(92, "Verifying ROM")
-        rom = verify_rom(ctx.base_path) if ctx.base_path else {"found": False}
+        rom = verify_rom(ctx.base_path, start_ts=start) if ctx.base_path \
+            else {"found": False}
         if can_build and result and result.get("ok") and not cancelled:
             if not rom.get("found"):
                 result["warnings"] = list(result.get("warnings") or []) + [
@@ -798,16 +828,32 @@ class SmartBuilder:
         except Exception:
             pass  # journaling must never break the build outcome
 
-        # F0.3: record per-project build result/duration; on success store
-        # the fingerprint so the next build can be skipped when up to date
-        incremental.record_build(self.db, self.project_id, bool(final.get("ok")),
-                                 duration_ms)
-        if final.get("ok") and not cancelled:
-            incremental.store_fingerprint(self.db, self.project_id,
-                                          incremental.fingerprint(
-                                              self.db, self.project_id, base_path))
-        else:
+        # F0.3 + PF-008 + PF-028: record the outcome. A success stores the
+        # full input manifest, the fingerprint, and the EXACT ROM artifact
+        # (path + sha1 + structural validation) so the next run can prove
+        # "up to date" and the emulator launches the artifact, not a guess.
+        if final.get("ok") and not cancelled and rom.get("found"):
+            artifact_rom = rom.get("output_path") or rom["path"]
+            try:
+                recorded = incremental.record_success(
+                    self.db, self.project_id, duration_ms, base_path,
+                    artifact_rom, build_check_id=check["id"])
+                vproblems = (recorded.get("validation") or {}).get("problems") or []
+                if vproblems:
+                    result["warnings"] = list(result.get("warnings") or []) + [
+                        "ROM artifact validation: %s" % "; ".join(vproblems)]
+                ctx.emit("note", text="build artifact recorded: %s (sha1 %s)"
+                         % (artifact_rom,
+                            (recorded.get("artifact") or {}).get("rom_sha1", "")[:12]))
+            except Exception as e:  # recording must never flip a successful build
+                incremental.record_build(self.db, self.project_id, True, duration_ms)
+                ctx.emit("note", text="could not record the build artifact: %s" % e)
+        elif final.get("ok") and not cancelled:
+            # make ok but no ROM produced: treat as success without artifact
+            incremental.record_build(self.db, self.project_id, True, duration_ms)
             incremental.clear_fingerprint(self.db, self.project_id)
+        else:
+            incremental.record_failure(self.db, self.project_id, duration_ms)
 
         outcome = {
             "ok": bool(final.get("ok")) and not cancelled and can_build,
@@ -842,6 +888,14 @@ class SmartBuilder:
                           build_log.path)
         except Exception:
             pass
+        # PF-036: plugins observe finished builds (never block them)
+        try:
+            from .. import plugins
+            plugins.manager().run_hook("on_build_done",
+                                        {k: v for k, v in outcome.items()
+                                         if k not in ("stdout", "stderr", "check")})
+        except Exception:
+            pass
         self.emit("done", **{k: v for k, v in outcome.items() if k != "check"})
         return outcome
 
@@ -858,6 +912,7 @@ def run_smart_build(
     cancel: Optional["threading.Event"] = None,
     require_toolchain: bool = True,
     force_clean: bool = False,
+    repair_policy: Optional[str] = None,
 ) -> Dict[str, Any]:
     """One-shot entry point used by the UI and tests."""
     return SmartBuilder(
@@ -870,4 +925,5 @@ def run_smart_build(
         cancel=cancel,
         require_toolchain=require_toolchain,
         force_clean=force_clean,
+        repair_policy=repair_policy,
     ).run()

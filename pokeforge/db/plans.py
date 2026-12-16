@@ -32,7 +32,7 @@ class PlansMixin:
                 1 if plan.is_blocked else 0, ts, ts,
             ),
         )
-        self.conn.commit()
+        self._commit()
         return plan_id
 
     def get_plan(self, plan_id: str) -> Optional[Dict[str, Any]]:
@@ -55,4 +55,4 @@ class PlansMixin:
             " WHERE id = ?",
             (now_iso(), now_iso(), plan_id),
         )
-        self.conn.commit()
+        self._commit()

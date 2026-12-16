@@ -6,9 +6,9 @@
 # Pure schema/field-map data: no imports needed.
 
 APP_NAME = "PokeForge"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # ---------------------------------------------------------------------------
 # Schema
@@ -343,6 +343,7 @@ CREATE TABLE IF NOT EXISTS effects_cache (
     description TEXT,
     source_file TEXT,
     source_line INTEGER,
+    condition TEXT,
     indexed_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_effectscache ON effects_cache(project_id, kind);
@@ -360,6 +361,8 @@ CREATE TABLE IF NOT EXISTS forms (
     abilities_json TEXT NOT NULL DEFAULT '[]',
     graphics_prefix TEXT,
     template TEXT,
+    trigger_item TEXT,
+    transformation_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -387,6 +390,10 @@ CREATE TABLE IF NOT EXISTS config_options (
     name TEXT NOT NULL,
     default_value TEXT,
     description TEXT,
+    is_conditional INTEGER NOT NULL DEFAULT 0,
+    condition TEXT,
+    unsupported INTEGER NOT NULL DEFAULT 0,
+    unsupported_reason TEXT,
     indexed_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_configopts ON config_options(project_id, header);
@@ -409,6 +416,8 @@ CREATE TABLE IF NOT EXISTS map_index (
     map_name TEXT,
     section TEXT,
     source_path TEXT,
+    status TEXT NOT NULL DEFAULT 'ok',
+    error TEXT,
     indexed_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_mapindex ON map_index(project_id);
@@ -427,6 +436,57 @@ CREATE TABLE IF NOT EXISTS entity_journal (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_journal_project ON entity_journal(project_id);
+
+-- Schema v4 (reliability + mechanics + build artifacts) -------------------
+
+-- PF-001..003: journal of every project transaction (state transitions,
+-- touched files, before/after hashes, rollback outcomes)
+CREATE TABLE IF NOT EXISTS transactions (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'apply',
+    state TEXT NOT NULL,
+    state_history_json TEXT NOT NULL DEFAULT '[]',
+    files_json TEXT NOT NULL DEFAULT '[]',
+    hashes_json TEXT NOT NULL DEFAULT '{}',
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transactions_project ON transactions(project_id, created_at);
+
+-- PF-008/PF-028: the EXACT ROM a successful build produced (the emulator
+-- launches this artifact, never a newest-.gba guess)
+CREATE TABLE IF NOT EXISTS build_artifacts (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    build_check_id TEXT,
+    rom_path TEXT NOT NULL,
+    rom_sha1 TEXT,
+    rom_size INTEGER,
+    fingerprint TEXT,
+    manifest_json TEXT,
+    validation_json TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_project ON build_artifacts(project_id, created_at);
+
+-- P2 (PF-020..025): visual battle-mechanics graphs for moves, abilities,
+-- statuses, items and custom battle conditions
+CREATE TABLE IF NOT EXISTS mechanics (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    entity_constant TEXT NOT NULL,
+    graph_json TEXT NOT NULL DEFAULT '{"nodes": [], "edges": {}}',
+    generated_script TEXT,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_mechanics_entity ON mechanics(project_id, kind, entity_constant);
+CREATE INDEX IF NOT EXISTS idx_mechanics_project ON mechanics(project_id);
 """
 
 # ---------------------------------------------------------------------------
@@ -534,6 +594,13 @@ CAMEL_MAPS = {
         "battle_script": "battleScript", "icon_emoji": "iconEmoji", "color_hex": "colorHex",
     },
 }
+
+# every project-owned table that full snapshots (PF-004) must cover
+SNAPSHOT_TABLES = (
+    "species", "moves", "types", "abilities", "items", "statuses",
+    "encounters", "trainers", "forms", "graphics_assets",
+    "project_config_values", "mechanics",
+)
 
 ENTITY_TABLES = {
     "species": "species",

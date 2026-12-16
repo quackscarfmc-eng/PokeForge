@@ -1,8 +1,15 @@
-# PokeForge — emulator launcher (roadmap F3.1)
+# PokeForge — emulator launcher (roadmap F3.1, artifact rework PF-028)
 #
-# One click from the app: build finished -> the ROM opens in the user's
-# configured emulator (mGBA / VBA-M autodetected, or an explicit path in
-# project settings / the settings view).
+# One click from the app: build finished -> the EXACT ROM that build
+# produced opens in the user's configured emulator (mGBA / VBA-M
+# autodetected, or an explicit path in project settings).
+#
+# PF-028: ROM selection is ARTIFACT-FIRST. A successful smart build records
+# its exact output (path + sha1 + validation) in build_artifacts; the
+# launcher uses that record and never guesses by modification time. Only
+# when no artifact exists (e.g. a brand-new project with a hand-copied
+# ROM) does it fall back to a directory scan — and the result then carries
+# an explicit warning instead of pretending to be sure.
 
 from __future__ import annotations
 
@@ -10,6 +17,8 @@ import os
 import shutil
 import subprocess
 from typing import Any, Dict, List, Optional
+
+from . import rom_validate
 
 _EMULATOR_CANDIDATES = [
     "mgba-qt", "mgba",
@@ -31,23 +40,20 @@ def known_emulator_names() -> List[str]:
     return list(_EMULATOR_CANDIDATES)
 
 
-def latest_rom(base_path: Optional[str], project_dir: Optional[str] = None) -> Optional[str]:
-    """Newest .gba: prefer the published ROM next to the checkout, then the
-    checkout itself."""
-    candidates: List[str] = []
-    for d in (project_dir, os.path.dirname(os.path.abspath(base_path)) if base_path else None,
-              base_path):
-        if d and os.path.isdir(d):
-            for name in os.listdir(d):
-                if name.endswith(".gba"):
-                    full = os.path.join(d, name)
-                    try:
-                        candidates.append((os.path.getmtime(full), full))
-                    except OSError:
-                        pass
-    if not candidates:
-        return None
-    return max(candidates)[1]
+def latest_rom(db, project_id: str,
+               base_path: Optional[str], project_dir: Optional[str] = None
+               ) -> Dict[str, Any]:
+    """The ROM to launch: the recorded build artifact when one exists;
+    otherwise an honest fallback with a warning (PF-028)."""
+    result = rom_validate.select_artifact(db, project_id, base_path)
+    if result.get("source") == "none" and project_dir:
+        # also look next to the checkout (published ROMs live there)
+        for full in rom_validate.find_roms(project_dir):
+            result = {"path": full, "source": "mtime-guess",
+                      "warning": "No build artifact recorded; using %s."
+                      % full}
+            break
+    return result
 
 
 def launch(emulator_path: str, rom_path: str) -> Dict[str, Any]:

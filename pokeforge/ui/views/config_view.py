@@ -84,6 +84,8 @@ class ConfigView(tk.Frame):
         self.tree.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
         ysb.pack(side="right", fill="y", pady=6)
         self.tree.tag_configure("changed", foreground=WARNING)
+        self.tree.tag_configure("conditional", foreground="#94a3b8")
+        self.tree.tag_configure("unsupported", foreground="#64748b")
         self.tree.bind("<Double-Button-1>", self._on_edit)
 
         self._refresh_data()
@@ -126,17 +128,32 @@ class ConfigView(tk.Frame):
             if q and q not in name.lower() and q not in (o.get("description") or "").lower():
                 continue
             changed = name in self.values
-            tags = ("changed",) if changed else ()
-            self.tree.insert("", "end", iid=str(o["id"]), tags=tags, values=(
+            tags = []
+            if o.get("unsupported"):
+                tags.append("unsupported")
+                display_name = "%s  (unsupported: %s)" % (
+                    name, o.get("unsupported_reason") or "not editable here")
+            elif o.get("is_conditional"):
+                tags.append("conditional")
+                display_name = "%s  [%s]" % (name, o.get("condition") or "#if")
+            else:
+                display_name = name
+            if changed:
+                tags.append("changed")
+            self.tree.insert("", "end", iid=str(o["id"]), tags=tuple(tags), values=(
                 o["header"].replace("include/config/", "").replace(".h", ""),
-                name,
+                display_name,
                 self.values.get(name, ""),
                 o.get("default_value") or ""))
             shown += 1
         n_changed = len(self.values)
+        n_unsup = sum(1 for o in self.options if o.get("unsupported"))
+        n_cond = sum(1 for o in self.options if o.get("is_conditional")
+                     and not o.get("unsupported"))
         self.count_label.configure(
-            text="%d options shown - %d with a PokeForge override"
-                 % (shown, n_changed))
+            text=("%d options shown - %d with a PokeForge override - "
+                   "%d conditional, %d unsupported (reported, never guessed)"
+                   % (shown, n_changed, n_cond, n_unsup)))
 
     # ------------------------------------------------------------------ actions
 
@@ -146,6 +163,16 @@ class ConfigView(tk.Frame):
             return
         option = next((o for o in self.options if str(o["id"]) == sel[0]), None)
         if not option:
+            return
+        if option.get("unsupported"):
+            from tkinter import messagebox as mb
+            mb.showinfo(
+                "Unsupported construct",
+                "%s cannot be edited safely by the Config Center:\n\n%s\n\n"
+                "The parser deliberately does not guess these constructs "
+                "(PF-017). Edit the header directly, then Refresh."
+                % (option["name"], option.get("unsupported_reason") or ""),
+                parent=self)
             return
         win = tk.Toplevel(self)
         win.title("Edit %s" % option["name"])
@@ -179,17 +206,29 @@ class ConfigView(tk.Frame):
                 config_center.clear_values(self.app.db, self.app.current_project_id,
                                            self.base_path,
                                            headers=[option["header"]])
-                rest = [{"header": o["header"], "name": n, "value": v}
+                header_of = {o["name"]: o["header"] for o in self.options}
+                rest = [{"header": header_of.get(n, option["header"]),
+                         "name": n, "value": v}
                         for n, v in self.values.items()]
                 if rest:
-                    config_center.apply_values(self.app.db,
-                                               self.app.current_project_id,
-                                               self.base_path, rest)
+                    result = config_center.apply_values(self.app.db,
+                                                        self.app.current_project_id,
+                                                        self.base_path, rest)
+                    if not result.get("ok"):
+                        self.app.toast("Config apply failed: %s"
+                                       % result.get("error", ""), "error")
+                        win.destroy()
+                        return
             else:
-                config_center.apply_values(
+                result = config_center.apply_values(
                     self.app.db, self.app.current_project_id, self.base_path,
                     [{"header": option["header"], "name": option["name"],
                       "value": value}])
+                if not result.get("ok"):
+                    self.app.toast("Config apply failed: %s"
+                                   % result.get("error", ""), "error")
+                    win.destroy()
+                    return
                 self.values[option["name"]] = value
             self._render_rows()
             win.destroy()
@@ -214,7 +253,11 @@ class ConfigView(tk.Frame):
         result = config_center.apply_values(self.app.db,
                                             self.app.current_project_id,
                                             self.base_path)
-        self.app.toast("Applied %d override(s) to %d header(s)"
+        if not result.get("ok"):
+            self.app.toast("Config apply failed: %s"
+                           % result.get("error", ""), "error")
+            return
+        self.app.toast("Applied %d override(s) to %d header(s) (transactional)"
                        % (result.get("values", 0), len(result.get("files", []))),
                        "success")
         self._refresh_data()
@@ -226,11 +269,15 @@ class ConfigView(tk.Frame):
                 "Remove every config override for this project? The headers "
                 "return to their upstream values.", parent=self):
             return
-        written = config_center.clear_values(self.app.db,
+        result = config_center.clear_values(self.app.db,
                                              self.app.current_project_id,
                                              self.base_path)
-        self.app.toast("Removed overrides from %d header(s)" % len(written),
-                       "success")
+        if not result.get("ok"):
+            self.app.toast("Remove failed: %s" % result.get("error", ""),
+                           "error")
+            return
+        self.app.toast("Removed overrides from %d header(s)"
+                       % len(result.get("files", [])), "success")
         self._refresh_data()
 
     def on_preset(self, name):

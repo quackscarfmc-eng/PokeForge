@@ -17,6 +17,21 @@ MARKER_BEGIN = "// >>> PokeForge: {constant} >>>"
 MARKER_END = "// <<< PokeForge: {constant} <<<"
 
 
+class AnchorNotFound(ValueError):
+    """An insertion anchor is missing from the target file (PF-009).
+
+    Never a warning, never a silent append: the caller must treat the
+    checkout as incompatible (or the requirement list in
+    pokeforge/compat/profiles.py as stale)."""
+
+    def __init__(self, pattern: str, kind: str, detail: str = ""):
+        self.pattern = pattern
+        self.kind = kind
+        msg = "%s anchor not found: %r%s" % (
+            kind, pattern, (" (%s)" % detail) if detail else "")
+        super().__init__(msg)
+
+
 def make_block(constant: str, content: str) -> str:
     return "%s\n%s\n%s" % (MARKER_BEGIN.format(constant=constant), content,
                            MARKER_END.format(constant=constant))
@@ -47,53 +62,72 @@ def _append_block(text: str, block: str) -> str:
     return text + "\n" + block + "\n"
 
 
-def insert_before_line(text: str, block: str, pattern: str) -> str:
-    """Insert a marker block before the first line matching `pattern`."""
+def insert_before_line(text: str, block: str, pattern: str,
+                      strict: bool = True) -> str:
+    """Insert a marker block before the first line matching `pattern`.
+
+    strict=True (the default) raises AnchorNotFound instead of appending
+    when the anchor line is missing (PF-009)."""
     lines = text.split("\n")
     rx = re.compile(pattern)
     for i, line in enumerate(lines):
         if rx.search(line):
             lines.insert(i, block)
             return "\n".join(lines)
+    if strict:
+        raise AnchorNotFound(pattern, "insert_before")
     return _append_block(text, block)
 
 
-def insert_after_line(text: str, block: str, pattern: str) -> str:
+def insert_after_line(text: str, block: str, pattern: str,
+                     strict: bool = True) -> str:
     lines = text.split("\n")
     rx = re.compile(pattern)
     for i, line in enumerate(lines):
         if rx.search(line):
             lines.insert(i + 1, block)
             return "\n".join(lines)
+    if strict:
+        raise AnchorNotFound(pattern, "insert_after")
     return _append_block(text, block)
 
 
-def insert_array_entry(text: str, block: str) -> str:
-    """Insert before the final '};' closing an array initializer."""
+def insert_array_entry(text: str, block: str, strict: bool = True) -> str:
+    """Insert before the final '};' closing an array initializer.
+
+    strict=True (the default) raises AnchorNotFound when no initializer
+    terminator exists — appending struct members outside an array would
+    generate uncompilable code (PF-009)."""
     idx = text.rfind("\n};")
-    if idx == -1:
-        lines = text.split("\n")
-        for i in range(len(lines) - 1, -1, -1):
-            if lines[i].strip() == "};":
-                lines.insert(i, block)
-                return "\n".join(lines)
-        return _append_block(text, block)
-    return text[:idx] + "\n" + block + text[idx:]
+    if idx != -1:
+        return text[:idx] + "\n" + block + text[idx:]
+    lines = text.split("\n")
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].strip() == "};":
+            lines.insert(i, block)
+            return "\n".join(lines)
+    if strict:
+        raise AnchorNotFound("}; (array initializer terminator)", "array_entry")
+    return _append_block(text, block)
 
 
 def apply_block(text: str, constant: str, content: str, kind: str,
-                pattern: str = "") -> str:
-    """Idempotently place a marker block into file text."""
+                pattern: str = "", strict: bool = True) -> str:
+    """Idempotently place a marker block into file text.
+
+    strict=True (the default) propagates AnchorNotFound from anchor-based
+    insertions; only kind="append" (deliberate trailing blocks fully owned
+    by PokeForge) may fall back to appending."""
     text, _removed = remove_block(text, constant)
     block = make_block(constant, content)
     if kind == "enum" or kind == "include":
         if not pattern:
             pattern = r"^\s*%s[,\s]" % re.escape(constant)
-        return insert_before_line(text, block, pattern)
+        return insert_before_line(text, block, pattern, strict=strict)
     if kind == "include_after":
-        return insert_after_line(text, block, pattern)
+        return insert_after_line(text, block, pattern, strict=strict)
     if kind == "array_entry":
-        return insert_array_entry(text, block)
+        return insert_array_entry(text, block, strict=strict)
     return _append_block(text, block)
 
 

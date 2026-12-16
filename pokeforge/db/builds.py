@@ -39,7 +39,7 @@ class BuildsMixin:
                 now_iso(), json.dumps(fixes or []), build_mode, iterations, log_file,
             ),
         )
-        self.conn.commit()
+        self._commit()
         return self._query_one("SELECT * FROM build_checks WHERE id = ?", (cid,))
 
     def list_build_checks(self, project_id: str, limit: int = 10) -> List[Dict[str, Any]]:
@@ -63,7 +63,7 @@ class BuildsMixin:
             " VALUES(?,?,?,?,?)",
             (check_id, seq, stream, message or "", now_iso()),
         )
-        self.conn.commit()
+        self._commit()
 
     def list_build_events(self, check_id: str) -> List[Dict[str, Any]]:
         return self._query(

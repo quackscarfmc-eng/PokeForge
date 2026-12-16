@@ -30,7 +30,7 @@ class ProjectsMixin:
             " created_at, updated_at) VALUES(?,?,?,?,?,?,?)",
             (pid, name, description, base_path, expansion_version, ts, ts),
         )
-        self.conn.commit()
+        self._commit()
         return self.get_project(pid)
 
     def update_project(self, project_id: str, fields: Dict[str, Any]) -> Dict[str, Any]:
@@ -52,12 +52,12 @@ class ProjectsMixin:
             params.append(now_iso())
             params.append(project_id)
             self.conn.execute("UPDATE projects SET %s WHERE id = ?" % ", ".join(sets), params)
-            self.conn.commit()
+            self._commit()
         return self.get_project(project_id)
 
     def delete_project(self, project_id: str) -> None:
         self.conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
-        self.conn.commit()
+        self._commit()
 
     def project_counts(self, project_id: str) -> Dict[str, int]:
         counts: Dict[str, int] = {}

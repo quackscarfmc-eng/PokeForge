@@ -23,6 +23,7 @@ class DatabaseCore:
         self._registry: List[Tuple[int, sqlite3.Connection]] = []
         self._closed = False
         self._journaling = False  # suppresses journaling during undo replay
+        self._deferred = False  # transaction manager: defer all commits
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         # bootstrap the schema once, on the creating thread's connection
         conn = self._new_conn()
@@ -114,6 +115,15 @@ class DatabaseCore:
             ident = threading.get_ident()
             self._registry = [(i, c) for (i, c) in self._registry if i != ident]
 
+    def _commit(self) -> None:
+        """Commit helper honouring the transaction manager's deferred mode.
+
+        While a transaction defers commits, repository methods' commits are
+        no-ops; the transaction itself performs ONE atomic commit (or a
+        rollback) after every queued database operation succeeded."""
+        if not self._deferred:
+            self.conn.commit()
+
     def _migrate(self) -> None:
         """Idempotent migrations for databases created by older versions."""
         cols = {r["name"] for r in self._query("PRAGMA table_info(projects)")}
@@ -122,11 +132,11 @@ class DatabaseCore:
                 "ALTER TABLE projects ADD COLUMN starter_area_distribution "
                 "INTEGER NOT NULL DEFAULT 1"
             )
-            self.conn.commit()
+            self._commit()
         move_cols = {r["name"] for r in self._query("PRAGMA table_info(moves)")}
         if "additional_effects" not in move_cols:
             self.conn.execute("ALTER TABLE moves ADD COLUMN additional_effects TEXT")
-            self.conn.commit()
+            self._commit()
         # smart builder: auto-fix audit trail on build checks
         bc_cols = {r["name"] for r in self._query("PRAGMA table_info(build_checks)")}
         for col, decl in (("fixes_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -139,7 +149,7 @@ class DatabaseCore:
                 self.conn.execute(
                     "ALTER TABLE build_checks ADD COLUMN %s %s" % (col, decl)
                 )
-                self.conn.commit()
+                self._commit()
         # roadmap P0-P4: project columns (emulator launcher F3.1, incremental
         # build control F0.3) - additive, safe on every old database
         for col, decl in (("emulator_path", "TEXT"),
@@ -148,17 +158,46 @@ class DatabaseCore:
                           ("last_build_duration_ms", "INTEGER")):
             if col not in cols:
                 self.conn.execute("ALTER TABLE projects ADD COLUMN %s %s" % (col, decl))
-        self.conn.commit()
+        self._commit()
         # F1.1 sprite import: per-species icon palette index
         sp_cols = {r["name"] for r in self._query("PRAGMA table_info(species)")}
         if "icon_pal_index" not in sp_cols:
             self.conn.execute("ALTER TABLE species ADD COLUMN icon_pal_index INTEGER")
-            self.conn.commit()
+            self._commit()
         # schema v3 tables (build_events, effects_cache, forms, graphics_assets,
         # config_options, project_config_values, map_index, entity_journal) are
         # CREATE TABLE IF NOT EXISTS inside SCHEMA_SQL - re-run the script so a
         # database created by schema v2 gains them in place
         self.conn.executescript(SCHEMA_SQL)
+        # schema v4: additive columns for pre-v4 databases (fresh databases
+        # already declare these inside SCHEMA_SQL)
+        cfg_cols = {r["name"] for r in self._query("PRAGMA table_info(config_options)")}
+        for col, decl in (("is_conditional", "INTEGER NOT NULL DEFAULT 0"),
+                          ("condition", "TEXT"),
+                          ("unsupported", "INTEGER NOT NULL DEFAULT 0"),
+                          ("unsupported_reason", "TEXT")):
+            if col not in cfg_cols:
+                self.conn.execute(
+                    "ALTER TABLE config_options ADD COLUMN %s %s" % (col, decl))
+                self._commit()
+        fx_cols = {r["name"] for r in self._query("PRAGMA table_info(effects_cache)")}
+        if "condition" not in fx_cols:
+            self.conn.execute("ALTER TABLE effects_cache ADD COLUMN condition TEXT")
+            self._commit()
+        map_cols = {r["name"] for r in self._query("PRAGMA table_info(map_index)")}
+        for col, decl in (("status", "TEXT NOT NULL DEFAULT 'ok'"),
+                          ("error", "TEXT")):
+            if col not in map_cols:
+                self.conn.execute("ALTER TABLE map_index ADD COLUMN %s %s" % (col, decl))
+                self._commit()
+        form_cols = {r["name"] for r in self._query("PRAGMA table_info(forms)")}
+        for col, decl in (("trigger_item", "TEXT"),
+                           ("transformation_json", "TEXT")):
+            if col not in form_cols:
+                self.conn.execute("ALTER TABLE forms ADD COLUMN %s %s" % (col, decl))
+                self._commit()
+        self.conn.executescript(SCHEMA_SQL)
+        self._commit()
 
     def _query(self, sql: str, params: Any = ()) -> List[Dict[str, Any]]:
         cur = self.conn.execute(sql, params)
@@ -179,4 +218,4 @@ class DatabaseCore:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
-        self.conn.commit()
+        self._commit()

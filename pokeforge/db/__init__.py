@@ -12,7 +12,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from .schema import (APP_NAME, APP_VERSION, BOOL_COLUMNS, CAMEL_MAPS,
-                     ENTITY_TABLES, JSON_COLUMNS, SCHEMA_SQL, SCHEMA_VERSION)
+                     ENTITY_TABLES, JSON_COLUMNS, SCHEMA_SQL, SCHEMA_VERSION,
+                     SNAPSHOT_TABLES)
 from .records import (camel_to_row, default_db_path, new_id, now_iso,
                       row_decode, row_to_camel)
 from .core import DatabaseCore
@@ -23,17 +24,19 @@ from .backups import BackupsMixin
 from .plans import PlansMixin
 from .builds import BuildsMixin
 from .catalog import CatalogMixin
+from .tx import TxAuditMixin, MechanicsMixin
 
 __all__ = [
     "Database", "APP_NAME", "APP_VERSION", "SCHEMA_VERSION", "SCHEMA_SQL",
     "ENTITY_TABLES", "JSON_COLUMNS", "BOOL_COLUMNS", "CAMEL_MAPS",
-    "now_iso", "new_id", "default_db_path", "row_decode", "row_to_camel",
-    "camel_to_row",
+    "SNAPSHOT_TABLES", "now_iso", "new_id", "default_db_path", "row_decode",
+    "row_to_camel", "camel_to_row",
 ]
 
 
 class Database(DatabaseCore, ProjectsMixin, EntitiesMixin, JournalMixin,
-               BackupsMixin, PlansMixin, BuildsMixin, CatalogMixin):
+               BackupsMixin, PlansMixin, BuildsMixin, CatalogMixin,
+               TxAuditMixin, MechanicsMixin):
     """SQLite-backed repository for all PokeForge entities.
 
     Thread-safe by design: SQLite connections may only be used from the

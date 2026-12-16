@@ -34,6 +34,9 @@ VIEW_SAFETY = "safety"
 VIEW_FILES = "files"
 VIEW_SPRITES = "sprites"
 VIEW_CONFIG = "config"
+VIEW_MECHANICS = "mechanics"
+VIEW_DEPS = "deps"
+VIEW_COMPARE = "compare"
 VIEW_GUIDE = "guide"
 VIEW_EXPORT = "export"
 VIEW_SETTINGS = "settings"
@@ -112,6 +115,9 @@ class PokeForgeApp(tk.Tk):
         from .views.files_view import FilesView
         from .views.sprites_view import SpriteStudioView
         from .views.config_view import ConfigView
+        from .views.mechanics_view import MechanicsView
+        from .views.deps_view import DepsView
+        from .views.compare_view import CompareView
         from .views.guide_view import GuideView
         from .views.export_view import ExportView
         from .views.settings_view import SettingsView
@@ -134,6 +140,9 @@ class PokeForgeApp(tk.Tk):
             VIEW_FILES: FilesView,
             VIEW_SPRITES: SpriteStudioView,
             VIEW_CONFIG: ConfigView,
+            VIEW_MECHANICS: MechanicsView,
+            VIEW_DEPS: DepsView,
+            VIEW_COMPARE: CompareView,
             VIEW_GUIDE: GuideView,
             VIEW_EXPORT: ExportView,
             VIEW_SETTINGS: SettingsView,
@@ -157,7 +166,10 @@ class PokeForgeApp(tk.Tk):
             {"id": VIEW_SAFETY, "label": "Build & Safety", "group": "Tools"},
             {"id": VIEW_FILES, "label": "Project Files", "group": "Tools"},
             {"id": VIEW_SPRITES, "label": "Sprite Studio", "group": "Content"},
+            {"id": VIEW_MECHANICS, "label": "Mechanics Lab", "group": "Content"},
             {"id": VIEW_CONFIG, "label": "Config Center", "group": "Tools"},
+            {"id": VIEW_DEPS, "label": "Dependencies", "group": "Tools"},
+            {"id": VIEW_COMPARE, "label": "Compare & Migrate", "group": "Tools"},
             {"id": VIEW_GUIDE, "label": "Guide", "group": "Overview"},
             {"id": VIEW_EXPORT, "label": "Export", "group": "Tools"},
             {"id": VIEW_SETTINGS, "label": "Settings", "group": "Tools"},
@@ -287,6 +299,8 @@ class PokeForgeApp(tk.Tk):
             view.pack(fill="both", expand=True)
             if run_smart and hasattr(view, "on_smart_build"):
                 self.after(150, view.on_smart_build)
+            if hasattr(view, "on_show"):
+                self.after(60, view.on_show)
         self._refresh_topbar()
 
     def reload_view(self):
@@ -565,17 +579,21 @@ class PokeForgeApp(tk.Tk):
         project = self.project
         if not project:
             return
-        rom = emulator_svc.latest_rom(project.get("base_path"))
-        if not rom:
+        rom = emulator_svc.latest_rom(self.db, project["id"],
+                                     project.get("base_path"))
+        if not rom or not rom.get("path"):
             self.toast("No ROM yet - run the smart build first", "info")
             return
+        if rom.get("source") == "mtime-guess":
+            self.toast(rom.get("warning", "guessing ROM by date - build first"),
+                       "warning")
         emulator_path = project.get("emulator_path") or emulator_svc.autodetect()
         if not emulator_path:
             self.toast("No GBA emulator found - set one in Settings", "warning")
             return
-        result = emulator_svc.launch(emulator_path, rom)
+        result = emulator_svc.launch(emulator_path, rom["path"])
         if result.get("ok"):
-            self.toast("Launched %s" % os.path.basename(rom), "success")
+            self.toast("Launched %s" % os.path.basename(rom["path"]), "success")
         else:
             self.toast("Could not launch: %s" % result.get("error"), "error")
 

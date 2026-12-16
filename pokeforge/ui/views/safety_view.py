@@ -94,13 +94,66 @@ class SafetyView(tk.Frame):
         self._build_checks_card(left)
         self._plans_card(left)
 
-        # right: backups
+        # right: backups + transaction journal
         right = tk.Frame(split, bg=BG)
         right.grid(row=0, column=1, sticky="nsew")
-        right.grid_rowconfigure(0, weight=1)
+        right.grid_rowconfigure(0, weight=3)
+        right.grid_rowconfigure(1, weight=2)
         self._backups_card(right)
+        self._transactions_card(right)
 
     # ------------------------------------------------------------------ cards
+
+    def _transactions_card(self, parent):
+        """PF-001: the transaction journal — every checkout modification
+        with its state machine and file hashes, auditable at a glance."""
+        card = tk.Frame(parent, bg=SURFACE, highlightthickness=1,
+                        highlightbackground=BORDER)
+        card.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
+        head = tk.Frame(card, bg=SURFACE)
+        head.pack(fill="x", padx=12, pady=(10, 4))
+        tk.Label(head, text="Transaction journal", bg=SURFACE, fg=FG,
+                 font=("DejaVu Sans", 10, "bold")).pack(side="left")
+        tk.Label(head, text="every checkout write, with its state machine",
+                 bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 7)).pack(
+            side="left", padx=(8, 0), pady=(4, 0))
+        self.tx_frame = tk.Frame(card, bg=SURFACE)
+        self.tx_frame.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self._render_transactions()
+
+    def _render_transactions(self):
+        if not hasattr(self, "tx_frame"):
+            return
+        for w in self.tx_frame.winfo_children():
+            w.destroy()
+        pid = self.app.current_project_id
+        if not pid:
+            return
+        rows = self.app.db.list_transactions(pid, limit=12)
+        if not rows:
+            tk.Label(self.tx_frame, text="No transactions yet.", bg=SURFACE,
+                     fg=MUTED, font=("DejaVu Sans", 8)).pack(pady=8, anchor="w")
+            return
+        state_color = {"COMMITTED": SUCCESS, "ABORTED": DANGER}
+        for t in rows:
+            color = state_color.get(t["state"], WARNING)
+            n_files = len(t.get("files") or [])
+            label = t["label"]
+            if len(label) > 46:
+                label = label[:43] + "..."
+            row = tk.Frame(self.tx_frame, bg=SURFACE)
+            row.pack(fill="x", pady=1)
+            tk.Label(row, text="%s" % t["state"], bg=SURFACE, fg=color,
+                     font=("DejaVu Sans", 7, "bold"), width=11,
+                     anchor="w").pack(side="left")
+            tk.Label(row, text="%s  (%d file%s)%s" % (
+                label, n_files, "s" if n_files != 1 else "",
+                "  " + (t.get("created_at") or "")[:19].replace("T", " ")),
+                bg=SURFACE, fg=(MUTED if t["state"] != "ABORTED" else FG),
+                font=("DejaVu Sans", 7), anchor="w").pack(
+                    side="left", fill="x", expand=True)
+            if t.get("error") and t["state"] == "ABORTED":
+                _bind_tooltip(row, t["error"][:300])
 
     def _refresh_env_line(self):
         """Toolchain doctor (F0.2, tiered discovery) + incremental build
@@ -209,13 +262,15 @@ class SafetyView(tk.Frame):
         card.grid(row=0, column=0, sticky="nsew")
         tk.Label(card, text="Backups", bg=SURFACE, fg=FG,
                  font=("DejaVu Sans", 11, "bold")).pack(anchor="w", padx=12, pady=(10, 2))
-        tk.Label(card, text="Snapshots of all custom content. Restoring also reverts "
-                            "patched files when possible.",
+        tk.Label(card, text="Complete, hash-verified snapshots of every project-"
+                            "owned table. Restore is previewed and validated; "
+                            "patched files revert when possible.",
                  bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 8),
                  wraplength=300, justify="left").pack(anchor="w", padx=12, pady=(0, 6))
         self.backups_frame = tk.Frame(card, bg=SURFACE)
         self.backups_frame.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         self._render_backups()
+        self._render_transactions()
 
     def _render_backups(self):
         for w in self.backups_frame.winfo_children():
@@ -230,19 +285,46 @@ class SafetyView(tk.Frame):
             row.pack(fill="x", pady=3)
             info = tk.Frame(row, bg=SURFACE_2)
             info.pack(side="left", fill="x", expand=True, pady=4, padx=(8, 0))
+            verify = self.app.db.verify_backup(b["id"])
+            state = "verified" if verify.get("ok") else "CHECK FAILED"
             tk.Label(info, text=b["label"], bg=SURFACE_2, fg=FG,
                      font=("DejaVu Sans", 8)).pack(anchor="w")
-            tk.Label(info, text="%s · %.1f KB" % (
-                b["created_at"][:19].replace("T", " "), (b["size_bytes"] or 0) / 1024),
-                bg=SURFACE_2, fg=MUTED, font=("DejaVu Sans", 7)).pack(anchor="w")
+            tk.Label(info, text="%s . %.1f KB . snapshot v%s . %s" % (
+                b["created_at"][:19].replace("T", " "),
+                (b["size_bytes"] or 0) / 1024,
+                verify.get("format_version", 1) if isinstance(
+                    verify.get("format_version"), int) else "-",
+                state),
+                bg=SURFACE_2, fg=(MUTED if verify.get("ok") else DANGER),
+                font=("DejaVu Sans", 7)).pack(anchor="w")
+            ttk.Button(row, text="Preview", width=8,
+                       command=lambda bid=b["id"]: self.on_preview_backup(bid)).pack(
+                           side="right", padx=(2, 2), pady=6)
             ttk.Button(row, text="Restore", width=8,
                        command=lambda bid=b["id"]: self.on_restore(bid)).pack(
-                side="right", padx=(4, 8), pady=6)
+                           side="right", padx=(2, 2), pady=6)
             ttk.Button(row, text="x", width=3,
                        command=lambda bid=b["id"]: self.on_delete_backup(bid)).pack(
-                side="right", pady=6)
+                           side="right", pady=6)
 
-    # ------------------------------------------------------------------ actions
+    def on_preview_backup(self, backup_id):
+        """PF-004: what a restore WOULD change, per table, before running it."""
+        preview = self.app.db.restore_preview(backup_id)
+        lines = ["Backup: %s" % preview.get("label", ""),
+                 "Snapshot created: %s (format v%s)" % (
+                     preview.get("created_at", "")[:19].replace("T", " "),
+                     preview.get("format_version", "?")),
+                 "",
+                 "%-20s %8s -> %s" % ("table", "current", "after restore"),
+                 "-" * 52]
+        for table, info in preview.get("tables", {}).items():
+            lines.append("%-20s %8d -> %d" % (table, info["current"],
+                                             info["backup"]))
+        lines += ["", "An auto-backup of the current state is created before "
+                  "any restore runs."]
+        messagebox.showinfo("Restore preview", "\n".join(lines), parent=self)
+
+
 
     def _ensure_base_bound(self) -> bool:
         """The smart build runs a REAL make, so the project must have a
@@ -434,15 +516,24 @@ class SafetyView(tk.Frame):
         self.on_smart_build(force_clean=True)
 
     def on_play_rom(self):
-        """F3.1: open the latest ROM in the configured emulator."""
+        """PF-028: open the EXACT ROM the last successful build recorded
+        (the build artifact), never a newest-.gba guess."""
         project = self.app.project or {}
-        rom = emulator_svc.latest_rom(project.get("base_path"))
-        if not rom:
+        rom = emulator_svc.latest_rom(self.db, self.app.current_project_id,
+                                       project.get("base_path"))
+        if not rom or not rom.get("path"):
             messagebox.showinfo(
                 "No ROM yet",
                 "No .gba ROM was found for this project yet - run the smart "
                 "build first, then Play ROM will launch it.", parent=self)
             return
+        if rom.get("source") == "mtime-guess":
+            if not messagebox.askyesno(
+                    "Unverified ROM",
+                    "%s\n\nLaunch it anyway?" % rom.get(
+                        "warning", "This ROM is not a recorded build "
+                        "artifact."), parent=self):
+                return
         emulator_path = project.get("emulator_path") or emulator_svc.autodetect()
         if not emulator_path:
             picked = filedialog.askopenfilename(
@@ -456,9 +547,9 @@ class SafetyView(tk.Frame):
             emulator_path = picked
             self.app.db.update_project(self.app.current_project_id,
                                        {"emulator_path": emulator_path})
-        result = emulator_svc.launch(emulator_path, rom)
+        result = emulator_svc.launch(emulator_path, rom["path"])
         if result.get("ok"):
-            self.app.toast("Launched %s" % os.path.basename(rom), "success")
+            self.app.toast("Launched %s" % os.path.basename(rom["path"]), "success")
         else:
             self.app.toast("Could not launch emulator: %s" % result.get("error"), "error")
 
@@ -747,11 +838,16 @@ class SafetyView(tk.Frame):
         self.app._refresh_topbar()
 
     def on_restore(self, backup_id):
+        preview = self.app.db.restore_preview(backup_id)
+        n_tables = len(preview.get("tables", {}))
         ConfirmDialog(
             self, "Restore backup?",
-            "Restoring replaces ALL current custom content with the snapshot. "
-            "An auto-backup of the current state is created first, and patched "
-            "files are reverted when possible.",
+            "Restoring replaces ALL current custom content with the snapshot "
+            "(%d tables, format v%s).\n\nThe restore is VALIDATED afterwards "
+            "(row counts must match exactly) and an auto-backup of the "
+            "current state is created first, so it can be undone. Use the "
+            "Preview button to see the per-table changes first."
+            % (n_tables, preview.get("format_version", "?")),
             confirm_label="Restore", destructive=True,
             on_confirm=lambda: self._do_restore(backup_id),
         )

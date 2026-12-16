@@ -31,12 +31,18 @@ class _Ctx:
     """Everything the fixers may look at for one smart-build run."""
 
     def __init__(self, db: Database, project_id: str, project: Dict[str, Any],
-                 base_path: Optional[str], emit: Callable[..., None]):
+                 base_path: Optional[str], emit: Callable[..., None],
+                 repair_policy: str = "report"):
         self.db = db
         self.project_id = project_id
         self.project = project
         self.base_path = base_path
         self.emit = emit
+        # PF-006 repair policy: "report" (default — only SAFE fixes run;
+        # confirm/lossy repairs are REPORTED as recommendations), "auto"
+        # (safe + confirm), "all" (lossy too — requires explicit opt-in)
+        self.repair_policy = repair_policy if repair_policy in ("report", "auto", "all") else "report"
+        self.recommendations: List[str] = []
         self.env: Optional[Dict[str, str]] = None
         self.diagnostics: List[_Diag] = []
         self.stdout = ""
@@ -167,6 +173,22 @@ _BUILTIN_TYPE_CONSTS = {t["constant"] for t in POKEMON_TYPES}
 _BUILTIN_ABILITY_CONSTS = {a["constant"] for a in BUILTIN_ABILITIES}
 
 
+def _may_apply(ctx: _Ctx, classification: str) -> bool:
+    """PF-006: may this repair class run under the active policy?"""
+    policy = getattr(ctx, "repair_policy", "report")
+    if policy == "all":
+        return True
+    if policy == "auto":
+        return classification in ("safe", "confirm")
+    return classification == "safe"
+
+
+def _recommend(ctx: _Ctx, message: str) -> None:
+    """Record a repair the current policy does not auto-apply; surfaced as
+    a recommendation with instructions to approve."""
+    ctx.recommendations.append(message)
+
+
 def _clamp(v: Any, lo: int, hi: int, default: int) -> int:
     try:
         v = int(v)
@@ -195,8 +217,16 @@ def _sanitize_species(ctx: _Ctx, row: Dict[str, Any]) -> List[str]:
     types = list(row.get("types") or [])
     fixed_types = [t for t in types if t in known_types]
     if len(fixed_types) != len(types):
-        repairs.append("dropped unknown type(s): %s"
-                       % ", ".join(t for t in types if t not in known_types))
+        if _may_apply(ctx, "lossy"):
+            repairs.append("dropped unknown type(s): %s"
+                           % ", ".join(t for t in types if t not in known_types))
+        else:
+            _recommend(ctx, "%s: drop unknown type(s) %s — the build will fail "
+                       "until the types exist or are removed (approve lossy "
+                       "repairs, or fix the species' types)"
+                       % (row.get("constant_name"),
+                          ", ".join(t for t in types if t not in known_types)))
+            fixed_types = list(types)  # keep the data; do not touch it
     if not fixed_types:
         fixed_types = ["TYPE_NORMAL"]
         repairs.append("types -> [TYPE_NORMAL]")
@@ -206,13 +236,20 @@ def _sanitize_species(ctx: _Ctx, row: Dict[str, Any]) -> List[str]:
     fixed_ab = [a for a in abilities if a in known_abilities or a == "ABILITY_NONE"]
     if len(fixed_ab) != len(abilities):
         dropped = [a for a in abilities if a not in fixed_ab]
-        if fixed_ab:
-            repairs.append("replaced unknown ability/ies: %s -> ABILITY_NONE"
-                           % ", ".join(dropped))
+        if fixed_ab or not abilities:
+            if _may_apply(ctx, "lossy"):
+                repairs.append("replaced unknown ability/ies: %s -> ABILITY_NONE"
+                               % ", ".join(dropped))
+            else:
+                _recommend(ctx, "%s: replace unknown ability/ies %s — kept "
+                           "as-is (approve lossy repairs or fix the species' "
+                           "abilities)" % (row.get("constant_name"),
+                                           ", ".join(dropped)))
+                fixed_ab = list(abilities)
     if not fixed_ab:
         if abilities:
             repairs.append("abilities %s -> [ABILITY_NONE] (none of them exist)"
-                           % ", ".join(abilities))
+                          % ", ".join(abilities))
         fixed_ab = ["ABILITY_NONE"]
     abilities = fixed_ab[:3]
 
@@ -236,19 +273,33 @@ def _sanitize_species(ctx: _Ctx, row: Dict[str, Any]) -> List[str]:
 
     # learnset: drop moves the checkout does not define
     known_moves = _known_constants(ctx, "MOVE")
-    learn = [m for m in (row.get("learnset_moves") or [])
-             if m.get("move_constant") in known_moves]
-    if len(learn) != len(row.get("learnset_moves") or []):
-        repairs.append("dropped %d learnset move(s) with unknown constants"
-                       % (len(row.get("learnset_moves") or []) - len(learn)))
+    learn_all = list(row.get("learnset_moves") or [])
+    learn = [m for m in learn_all if m.get("move_constant") in known_moves]
+    if len(learn) != len(learn_all):
+        if _may_apply(ctx, "lossy"):
+            repairs.append("dropped %d learnset move(s) with unknown constants"
+                           % (len(learn_all) - len(learn)))
+        else:
+            _recommend(ctx, "%s: drop %d learnset move(s) with unknown "
+                       "constants — kept as-is (approve lossy repairs or fix "
+                       "the learnset)" % (row.get("constant_name"),
+                                          len(learn_all) - len(learn)))
+            learn = learn_all
 
     # evolutions: drop targets that do not exist
     known_species = _known_constants(ctx, "SPECIES")
-    evos = [e for e in (row.get("evolutions") or [])
-            if e.get("target_species") in known_species]
-    if len(evos) != len(row.get("evolutions") or []):
-        repairs.append("dropped %d evolution(s) with unknown targets"
-                       % (len(row.get("evolutions") or []) - len(evos)))
+    evos_all = list(row.get("evolutions") or [])
+    evos = [e for e in evos_all if e.get("target_species") in known_species]
+    if len(evos) != len(evos_all):
+        if _may_apply(ctx, "lossy"):
+            repairs.append("dropped %d evolution(s) with unknown targets"
+                           % (len(evos_all) - len(evos)))
+        else:
+            _recommend(ctx, "%s: drop %d evolution(s) with unknown targets "
+                       "— kept as-is (approve lossy repairs or fix the "
+                       "evolutions)" % (row.get("constant_name"),
+                                        len(evos_all) - len(evos)))
+            evos = evos_all
 
     if not repairs:
         return []
@@ -332,7 +383,11 @@ def _sanitize_trivial(ctx: _Ctx, kind: str, row: Dict[str, Any]) -> List[str]:
 
 def _sanitize_all_entities(ctx: _Ctx) -> List[str]:
     """Validate + auto-repair every entity in the project. Returns a
-    human-readable list of repairs (empty when everything was healthy)."""
+    human-readable list of repairs (empty when everything was healthy).
+
+    Reference repairs in trainer parties / encounters are LOSSY (they
+    replace or drop user-chosen constants): under the default report-only
+    policy they are detected and reported, never applied (PF-006)."""
     repairs: List[str] = []
     for row in ctx.db.list_entities("species", ctx.project_id):
         repairs.extend("%s: %s" % (row["constant_name"], r)
@@ -344,9 +399,47 @@ def _sanitize_all_entities(ctx: _Ctx) -> List[str]:
         for row in ctx.db.list_entities(kind, ctx.project_id):
             repairs.extend("%s: %s" % (row["constant_name"], r)
                            for r in _sanitize_trivial(ctx, kind, row))
-    repairs.extend(_sanitize_trainers(ctx))
-    repairs.extend(_sanitize_encounters(ctx))
+    if _may_apply(ctx, "lossy"):
+        repairs.extend(_sanitize_trainers(ctx))
+        repairs.extend(_sanitize_encounters(ctx))
+    else:
+        _audit_dangling_refs(ctx)
     return repairs
+
+
+def _audit_dangling_refs(ctx: _Ctx) -> None:
+    """Detect-only pass over trainer parties / encounter rows: reports the
+    same problems _sanitize_trainers/_sanitize_encounters would fix, without
+    touching a single row (PF-006 diagnostics-first)."""
+    known_species = _known_constants(ctx, "SPECIES")
+    known_items = _known_constants(ctx, "ITEM")
+    known_abilities = _known_constants(ctx, "ABILITY") | _BUILTIN_ABILITY_CONSTS
+    known_moves = _known_constants(ctx, "MOVE")
+    for trow in ctx.db.list_entities("trainers", ctx.project_id):
+        for m in trow.get("party") or []:
+            if m.get("species_constant") and m["species_constant"] not in known_species:
+                _recommend(ctx, "trainer %s: party species %s does not exist — "
+                           "pick a real species in the trainer editor"
+                           % (trow.get("trainer_name"), m["species_constant"]))
+            if m.get("held_item_constant") and m["held_item_constant"] not in known_items:
+                _recommend(ctx, "trainer %s: held item %s does not exist"
+                           % (trow.get("trainer_name"), m["held_item_constant"]))
+            if m.get("ability_constant") and m["ability_constant"] not in known_abilities:
+                _recommend(ctx, "trainer %s: ability %s does not exist"
+                           % (trow.get("trainer_name"), m["ability_constant"]))
+            bad_moves = [mv for mv in (m.get("moves") or []) if mv not in known_moves]
+            if bad_moves:
+                _recommend(ctx, "trainer %s: party move(s) %s do not exist"
+                           % (trow.get("trainer_name"), ", ".join(bad_moves)))
+    for erow in ctx.db.list_entities("encounters", ctx.project_id):
+        if erow.get("species_constant") and erow["species_constant"] not in known_species:
+            _recommend(ctx, "encounter %s/%s: species %s does not exist"
+                       % (erow.get("map_label"), erow.get("method"),
+                          erow["species_constant"]))
+        if erow.get("held_item_constant") and erow["held_item_constant"] not in known_items:
+            _recommend(ctx, "encounter %s/%s: item %s does not exist"
+                       % (erow.get("map_label"), erow.get("method"),
+                          erow["held_item_constant"]))
 
 
 def _fallback_species(ctx: _Ctx) -> str:
@@ -464,7 +557,23 @@ def _checkout_map_labels(ctx: _Ctx) -> List[str]:
 
 def _fix_duplicate_constants(ctx: _Ctx) -> List[str]:
     """Renumber duplicate constant_name values within the same project
-    (second SPECIES_XYZ becomes SPECIES_XYZ_PF, with reference propagation)."""
+    (second SPECIES_XYZ becomes SPECIES_XYZ_PF, with reference propagation).
+
+    CONFIRM class (PF-006): it renames user-chosen constants, so in the
+    default report-only policy it becomes a recommendation instead."""
+    if not _may_apply(ctx, "confirm"):
+        # count only; report without touching anything
+        for kind in ("species", "moves", "types", "abilities", "items", "statuses"):
+            counts: Dict[str, int] = {}
+            for row in ctx.db.list_entities(kind, ctx.project_id):
+                counts[row["constant_name"]] = counts.get(row["constant_name"], 0) + 1
+            for name, n in counts.items():
+                if n > 1:
+                    _recommend(ctx, "%s: duplicate constant %s (%d rows) — "
+                               "renumbering needs approved (confirm) repairs; "
+                               "fix the duplicates in the editor for full "
+                               "control" % (kind, name, n))
+        return []
     repairs: List[str] = []
     for kind in ("species", "moves", "types", "abilities", "items", "statuses"):
         seen: Dict[str, int] = {}
@@ -531,26 +640,41 @@ def _fix_learnset(ctx: _Ctx) -> List[str]:
                 changed = True
             fixed.append({"level": lvl, "move_constant": m.get("move_constant")})
         if not fixed:
-            fixed = [{"level": 1, "move_constant": "MOVE_TACKLE"}]
-            changed = True
-            repairs.append("%s: empty learnset -> [lvl 1 MOVE_TACKLE]"
-                           % row["constant_name"])
+            if _may_apply(ctx, "confirm"):
+                fixed = [{"level": 1, "move_constant": "MOVE_TACKLE"}]
+                changed = True
+                repairs.append("%s: empty learnset -> [lvl 1 MOVE_TACKLE]"
+                               % row["constant_name"])
+            else:
+                _recommend(ctx, "%s: empty learnset would get a default lvl 1 "
+                           "MOVE_TACKLE — the build will fail with an empty "
+                           "learnset array; add a move in the editor or "
+                           "approve confirm repairs" % row["constant_name"])
         if changed:
             ctx.db.update_entity("species", row["id"], {"learnset_moves": fixed})
     return repairs
 
 
 def _fix_party_size(ctx: _Ctx) -> List[str]:
-    """Truncate trainer parties to the 6-Pokémon battle limit."""
+    """Truncate trainer parties to the 6-Pokémon battle limit.
+
+    LOSSY class (PF-006): truncation deletes party members; report-only by
+    default, applied solely with an explicit all-repairs approval."""
     repairs: List[str] = []
     for trow in ctx.db.list_entities("trainers", ctx.project_id):
         party = trow.get("party") or []
         if len(party) > 6:
-            dropped = len(party) - 6
-            ctx.db.update_entity("trainers", trow["id"], {
-                "party": party[:6], "party_size": 6})
-            repairs.append("trainer %s: party %d -> 6 (%d dropped)"
-                           % (trow.get("trainer_name"), len(party), dropped))
+            if _may_apply(ctx, "lossy"):
+                dropped = len(party) - 6
+                ctx.db.update_entity("trainers", trow["id"], {
+                    "party": party[:6], "party_size": 6})
+                repairs.append("trainer %s: party %d -> 6 (%d dropped)"
+                               % (trow.get("trainer_name"), len(party), dropped))
+            else:
+                _recommend(ctx, "trainer %s: party of %d exceeds the 6-slot "
+                           "battle limit — remove members in the trainer "
+                           "editor (truncation deletes data and is never "
+                           "automatic)" % (trow.get("trainer_name"), len(party)))
         elif trow.get("party_size") not in (len(party), None) and party:
             ctx.db.update_entity("trainers", trow["id"],
                                  {"party_size": len(party)})
@@ -578,7 +702,9 @@ def _fix_party_size(ctx: _Ctx) -> List[str]:
 def _fix_encounter_overflow_and_maps(ctx: _Ctx) -> List[str]:
     """GBA wild tables are exactly 12 slots (10 for fishing). Overflow rows
     are relocated to another known map with free slots; encounters pointing
-    at maps that do not exist in the checkout move to the first known map."""
+    at maps that do not exist in the checkout move to the first known map.
+
+    CONFIRM class (PF-006): relocates content; report-only by default."""
     repairs: List[str] = []
     known_maps = _checkout_map_labels(ctx)
     if not known_maps:
@@ -589,11 +715,18 @@ def _fix_encounter_overflow_and_maps(ctx: _Ctx) -> List[str]:
     # 1. unknown map relocation
     for row in rows:
         if row.get("map_label") not in known_maps:
-            ctx.db.update_entity("encounters", row["id"],
-                                 {"map_label": fallback_map})
-            repairs.append("encounter %s: unknown map %s -> %s"
+            if _may_apply(ctx, "confirm"):
+                ctx.db.update_entity("encounters", row["id"],
+                                     {"map_label": fallback_map})
+                repairs.append("encounter %s: unknown map %s -> %s"
+                               % (row.get("location") or row["id"],
+                                  row.get("map_label"), fallback_map))
+            else:
+                _recommend(ctx, "encounter %s: map %s does not exist in this "
+                           "checkout — pick a real map in the encounter editor "
+                           "(relocation needs approved (confirm) repairs)"
                            % (row.get("location") or row["id"],
-                              row.get("map_label"), fallback_map))
+                              row.get("map_label")))
 
     # 2. slot overflow per (map, method)
     MAX_PER_METHOD = {"grass": 12, "water": 12, "rock_smash": 12,
@@ -604,6 +737,12 @@ def _fix_encounter_overflow_and_maps(ctx: _Ctx) -> List[str]:
     for (map_label, method), encs in groups.items():
         cap = MAX_PER_METHOD.get(method, 12)
         if len(encs) <= cap:
+            continue
+        if not _may_apply(ctx, "confirm"):
+            _recommend(ctx, "map %s/%s: %d rows exceed the %d-slot table — "
+                       "move or delete the extra encounters in the editor "
+                       "(relocation needs approved (confirm) repairs)"
+                       % (map_label, method, len(encs), cap))
             continue
         overflow = encs[cap:]
         # find a known map with space in the same method
@@ -637,9 +776,11 @@ def _fix_encounter_overflow_and_maps(ctx: _Ctx) -> List[str]:
 
 
 def _preflight_data_repair(ctx: _Ctx) -> None:
-    """Run every proactive fixer and record ONE audit entry when anything
-    was repaired (kept cheap: each fixer returns [] when healthy)."""
+    """Run every proactive fixer under the active repair policy and record
+    ONE audit entry when anything was repaired, plus a RECOMMENDATIONS entry
+    for everything the policy deliberately left untouched (PF-006)."""
     repairs: List[str] = []
+    before_recommend = list(ctx.recommendations)
     repairs.extend(_fix_duplicate_constants(ctx))
     repairs.extend(_fix_duplicate_ids(ctx))
     repairs.extend(_sanitize_all_entities(ctx))
@@ -652,7 +793,20 @@ def _preflight_data_repair(ctx: _Ctx) -> None:
         ctx.record(_mkfix(
             "data-repair", "Repaired %d project data issue(s)" % len(repairs),
             "; ".join(repairs[:12]) + (" ..." if len(repairs) > 12 else ""),
-            changed=True))
+            changed=True, classification="safe"))
+    new_recommendations = [r for r in ctx.recommendations if r not in before_recommend]
+    if new_recommendations:
+        ctx.record(_mkfix(
+            "data-repair-recommendations",
+            "%d issue(s) found and NOT auto-repaired" % len(new_recommendations),
+            "Diagnostics-first mode (report-only repairs): nothing was "
+            "changed. " + "; ".join(new_recommendations[:12])
+            + (" ..." if len(new_recommendations) > 12 else ""),
+            changed=False, classification="lossy",
+            guidance="Fix these in the editors (full control), or enable "
+                     "more automatic repairs in Settings -> Repair policy "
+                     "(confirm repairs apply with 'auto', lossy repairs only "
+                     "with explicit 'all' approval)."))
 
 
 # ---------------------------------------------------------------------------

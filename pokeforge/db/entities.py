@@ -99,7 +99,7 @@ class EntitiesMixin:
         elif entity == "trainers":
             for i, p in enumerate(data.get("party") or []):
                 self._insert_party_member(eid, p, i, ts)
-        self.conn.commit()
+        self._commit()
         row = self.get_entity(entity, eid)
         self._journal(project_id, entity, eid,
                       (row or {}).get("constant_name"), "create", {},
@@ -145,7 +145,7 @@ class EntitiesMixin:
             self.conn.execute("DELETE FROM trainer_party WHERE trainer_id = ?", (entity_id,))
             for i, p in enumerate(data["party"]):
                 self._insert_party_member(entity_id, p, i, ts)
-        self.conn.commit()
+        self._commit()
         if before is not None:
             changed = {k: v for k, v in data.items() if k not in
                        ("id", "project_id", "created_at", "updated_at")}
@@ -163,7 +163,7 @@ class EntitiesMixin:
         if not self._journaling:
             snapshot = self.get_entity(entity, entity_id)
         self.conn.execute("DELETE FROM %s WHERE id = ?" % table, (entity_id,))
-        self.conn.commit()
+        self._commit()
         if snapshot is not None:
             self._journal(snapshot.get("project_id"), entity, entity_id,
                           snapshot.get("constant_name"), "delete", {},

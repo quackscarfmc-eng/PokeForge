@@ -356,6 +356,8 @@ class SpeciesEditor(EditorDialog):
                    command=self._add_mega_form).pack(side="left")
         ttk.Button(bar, text="+ Regional variant",
                    command=self._add_regional_form).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Transformation...",
+                   command=self._edit_transformation).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="Remove selected",
                    command=self._remove_form).pack(side="left", padx=(6, 0))
 
@@ -382,6 +384,78 @@ class SpeciesEditor(EditorDialog):
         for f in app.db.list_forms(pid, self._form_constant):
             self.forms_tree.insert("", "end", iid=f["id"], values=(
                 f["constant"], f.get("template") or "", f.get("trigger_item") or ""))
+
+    def _edit_transformation(self):
+        """PF-024: advanced transformation editor for the selected form —
+        reversion conditions, temporary transformations, HP restore."""
+        app = self._find_app()
+        sel = self.forms_tree.selection()
+        if app is None or not sel:
+            tk_messagebox.showinfo(
+                "Select a form",
+                "Select a form in the table first, then press Transformation...",
+                parent=self)
+            return
+        form = app.db.get_form(sel[0])
+        if not form:
+            return
+        model = form.get("transformation") or {"reversion": "revert_on_switch_out"}
+        win = tk.Toplevel(self)
+        win.title("Transformation - %s" % form["constant"])
+        win.configure(bg=SURFACE)
+        win.transient(self)
+        win.grab_set()
+        wrap = tk.Frame(win, bg=SURFACE, padx=14, pady=12)
+        wrap.pack(fill="both", expand=True)
+        tk.Label(wrap, text="Advanced transformation model (PF-024)", bg=SURFACE,
+                 fg=FG, font=("DejaVu Sans", 11, "bold")).pack(anchor="w")
+        tk.Label(wrap, text="Reversion condition: what turns the form back into "
+                            "its base species.", bg=SURFACE, fg=MUTED,
+                 font=("DejaVu Sans", 8)).pack(anchor="w", pady=(2, 6))
+        v_rev = tk.StringVar(value=model.get("reversion", "revert_on_switch_out"))
+        revs = list(self._forms_svc.TRANSFORMATION_REVERSION)
+        ttk.Combobox(wrap, textvariable=v_rev, values=revs, state="readonly",
+                     width=32).pack(anchor="w", pady=(0, 6))
+        v_turns = tk.StringVar(value=str(model.get("duration_turns", 3)))
+        ttk.Label(wrap, text="Duration (turns) — revert_after_turns only",
+                  bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 8)).pack(anchor="w")
+        ttk.Entry(wrap, textvariable=v_turns, width=8).pack(anchor="w")
+        v_weather = tk.StringVar(value=model.get("weather", ""))
+        ttk.Label(wrap, text="Weather constant (WEATHER_*) — revert_if_weather only",
+                  bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 8)).pack(anchor="w")
+        ttk.Entry(wrap, textvariable=v_weather, width=24).pack(anchor="w")
+        v_temp = tk.BooleanVar(value=bool(model.get("temporary")))
+        ttk.Checkbutton(wrap, text="Temporary transformation (reverts automatically)",
+                        variable=v_temp).pack(anchor="w", pady=(6, 0))
+        v_hp = tk.BooleanVar(value=model.get("revert_stats_restore", True))
+        ttk.Checkbutton(wrap, text="Restore HP when reverting (vanilla behaviour)",
+                        variable=v_hp).pack(anchor="w")
+
+        def save():
+            try:
+                updated = self._forms_svc.set_form_transformation(
+                    app.db, app.current_project_id, form["id"], {
+                        "reversion": v_rev.get(),
+                        "duration_turns": int(v_turns.get() or 0),
+                        "weather": v_weather.get().strip(),
+                        "temporary": bool(v_temp.get()),
+                        "revert_stats_restore": bool(v_hp.get()),
+                    })
+            except ValueError as e:
+                tk_messagebox.showerror("Transformation rejected", str(e),
+                                        parent=win)
+                return
+            win.destroy()
+            tk_messagebox.showinfo(
+                "Transformation saved",
+                self._forms_svc.transformation_notes(updated), parent=self)
+
+        rowf = tk.Frame(wrap, bg=SURFACE)
+        rowf.pack(fill="x", pady=(10, 0))
+        ttk.Button(rowf, text="Save", style="Primary.TButton",
+                   command=save).pack(side="right")
+        ttk.Button(rowf, text="Cancel", command=win.destroy).pack(
+            side="right", padx=(0, 6))
 
     def _form_dialog(self, template):
         app = self._find_app()

@@ -175,9 +175,140 @@ class SettingsView(tk.Frame):
         ttk.Button(danger, text="Delete project", style="Danger.TButton",
                    command=self.on_delete).pack(anchor="w", padx=14, pady=(0, 12))
 
+        # PF-006 repair policy + PF-033..036 integrations
+        self._repair_policy_card(wrap, row=4)
+        self._integrations_card(wrap, row=5)
+
         self._app_info_card()
 
     # ------------------------------------------------------------------
+
+    REPAIR_POLICIES = (
+        ("report", "Report-only (default)",
+         "Only SAFE repairs (id renumbering, range clamping) run "
+         "automatically. Confirmation-class and lossy repairs are reported "
+         "as recommendations with instructions — nothing is ever deleted "
+         "or renamed without your approval."),
+        ("auto", "Auto (safe + confirm)",
+         "Adds confirmation-class repairs: constant renumbering, empty-learnset "
+         "guards, encounter relocation. Still no data loss."),
+        ("all", "All (includes lossy — explicit approval)",
+         "Drops unknown references, truncates oversized parties. Only use "
+         "this when you accept that user data can be deleted."),
+    )
+
+    def _repair_policy_card(self, parent, row: int):
+        """PF-006: the smart builder's repair policy, per project."""
+        card = tk.Frame(parent, bg=SURFACE, highlightthickness=1,
+                        highlightbackground=BORDER)
+        card.grid(row=row, column=0, sticky="nsew", pady=(0, 10))
+        tk.Label(card, text="Repair policy (smart build)", bg=SURFACE, fg=FG,
+                 font=("DejaVu Sans", 11, "bold")).pack(anchor="w", padx=14,
+                                                        pady=(10, 2))
+        tk.Label(card, text="Diagnostics-first is the default: destructive "
+                            "repairs never happen automatically.",
+                 bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 8)).pack(
+            anchor="w", padx=14)
+        pid = self.app.current_project_id
+        current = (self.app.db.get_setting("repair_policy:%s" % pid) or "report")
+        if current not in (p[0] for p in self.REPAIR_POLICIES):
+            current = "report"
+        self.policy_var = tk.StringVar(value=next(
+            lbl for key, lbl, _ in self.REPAIR_POLICIES if key == current))
+        desc = tk.Label(card, text="", bg=SURFACE, fg=MUTED,
+                        font=("DejaVu Sans", 8), wraplength=640, justify="left")
+        desc.pack(anchor="w", padx=14, pady=(4, 0))
+
+        def on_change(*_):
+            key = next(k for k, lbl, _ in self.REPAIR_POLICIES
+                       if lbl == self.policy_var.get())
+            desc.configure(text=next(d for k, _l, d in self.REPAIR_POLICIES
+                                    if k == key))
+            self.app.db.set_setting("repair_policy:%s" % pid, key)
+            self.app.toast("Repair policy: %s" % key, "info")
+
+        ttk.Combobox(card, textvariable=self.policy_var, state="readonly",
+                     values=[lbl for _, lbl, _ in self.REPAIR_POLICIES],
+                     width=44).pack(anchor="w", padx=14, pady=(4, 2))
+        self.policy_var.trace_add("write", on_change)
+        # initial description (without toasting)
+        key0 = next(k for k, lbl, _ in self.REPAIR_POLICIES
+                   if lbl == self.policy_var.get())
+        desc.configure(text=next(d for k, _l, d in self.REPAIR_POLICIES if k == key0))
+        tk.Label(card, text="", bg=SURFACE).pack(pady=4)
+
+    def _integrations_card(self, parent, row: int):
+        """PF-033..036: external tools + plugins status."""
+        from ...services import external_tools
+        from ... import plugins
+        card = tk.Frame(parent, bg=SURFACE, highlightthickness=1,
+                        highlightbackground=BORDER)
+        card.grid(row=row, column=0, sticky="nsew", pady=(0, 10))
+        tk.Label(card, text="External tools & plugins", bg=SURFACE, fg=FG,
+                 font=("DejaVu Sans", 11, "bold")).pack(anchor="w", padx=14,
+                                                        pady=(10, 2))
+        pid = self.app.current_project_id
+        project = self.app.project or {}
+        status = external_tools.external_tools_status(self.app.db, pid,
+                                                      project.get("base_path"))
+        rows = [
+            ("PoryMap", "found" if status["porymap"]["found"] else
+             "not found — install from github.com/huderlem/porymap",
+             "Open maps in PoryMap",
+             lambda: self._run_integration(
+                 lambda: external_tools.open_in_porymap(self.app.db, pid,
+                                                        project.get("base_path")))),
+            ("PoryScript", "found" if status["poryscript"]["found"] else
+             "not found — %d .pory script(s) wait in data/scripts"
+             % len(status["poryscript"]["scripts"]) if
+             status["poryscript"]["scripts"] else "not found",
+             "Compile .pory scripts",
+             lambda: self._run_integration(
+                 lambda: external_tools.compile_pory_scripts(
+                     self.app.db, pid, project.get("base_path")))),
+            ("Hex Maniac Advance",
+             "found" if status["hma"]["found"] else "not found (Windows tool)",
+             "Open ROM in HMA",
+             lambda: self._run_integration(
+                 lambda: external_tools.open_rom_in_hma(
+                     self.app.db, pid, project.get("base_path")))),
+        ]
+        for name, note, action_label, cmd in rows:
+            r = tk.Frame(card, bg=SURFACE)
+            r.pack(fill="x", padx=14, pady=3)
+            tk.Label(r, text="%s: %s" % (name, note), bg=SURFACE, fg=MUTED,
+                     font=("DejaVu Sans", 8)).pack(side="left")
+            ttk.Button(r, text=action_label, command=cmd).pack(side="right")
+        info = plugins.manager().describe()
+        plug = tk.Frame(card, bg=SURFACE)
+        plug.pack(fill="x", padx=14, pady=(6, 10))
+        if info["plugins"]:
+            for p in info["plugins"]:
+                tk.Label(plug, text="plugin: %s v%s by %s — hooks: %s" % (
+                    p["name"], p["version"], p["author"],
+                    ", ".join("%s(%d)" % kv for kv in p["hooks"].items()) or "none"),
+                    bg=SURFACE, fg=FG, font=("DejaVu Sans", 8)).pack(anchor="w")
+        else:
+            tk.Label(plug, text="plugins: none loaded — drop .py files in "
+                     "~/.local/share/pokeforge/plugins/ (see docs/plugins.md)",
+                     bg=SURFACE, fg=MUTED, font=("DejaVu Sans", 8)).pack(anchor="w")
+        for q in info["quarantined"]:
+            tk.Label(plug, text="quarantined plugin: %s" % q["plugin"],
+                     bg=SURFACE, fg=DANGER, font=("DejaVu Sans", 8)).pack(anchor="w")
+
+    def _run_integration(self, fn):
+        try:
+            result = fn()
+        except Exception as e:
+            self.app.toast("integration failed: %s" % e, "error")
+            return
+        if result.get("ok"):
+            self.app.toast(result.get("note") or "done", "success")
+        else:
+            from tkinter import messagebox as mb
+            mb.showinfo("Integration unavailable",
+                        result.get("guidance") or result.get("reason") or "failed",
+                        parent=self)
 
     def _toolchain_card(self, parent, row: int = None):
         """devkitPro toolchain manager: detection status, custom path and a

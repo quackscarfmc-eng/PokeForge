@@ -107,7 +107,13 @@ def _gcc_errors(stderr: str) -> List[Dict[str, Any]]:
 
 
 def _mkfix(fixer: str, title: str, detail: str, files: Optional[List[str]] = None,
-           changed: bool = True, guidance: Optional[str] = None) -> Dict[str, Any]:
+           changed: bool = True, guidance: Optional[str] = None,
+           classification: str = "safe") -> Dict[str, Any]:
+    """One fix/finding record in the build audit trail.
+
+    classification (PF-006): "safe" (applied automatically under every
+    policy), "confirm" (needs the auto policy or approval), "lossy"
+    (changes/deletes user data — never automatic by default)."""
     return {
         "fixer": fixer,
         "title": title,
@@ -115,6 +121,7 @@ def _mkfix(fixer: str, title: str, detail: str, files: Optional[List[str]] = Non
         "files": files or [],
         "changed": changed,
         "guidance": guidance,
+        "classification": classification,
     }
 
 
@@ -123,18 +130,39 @@ def _mkfix(fixer: str, title: str, detail: str, files: Optional[List[str]] = Non
 # ---------------------------------------------------------------------------
 
 
-def verify_rom(base_path: str) -> Dict[str, Any]:
-    """Find the newest .gba in the checkout and read its header."""
+def verify_rom(base_path: str, start_ts: Optional[float] = None) -> Dict[str, Any]:
+    """Identify the ROM the make just produced.
+
+    PF-028: never a blind newest-.gba guess. Preference order:
+      1. the canonical make output (pokeemerald.gba) when it was written
+         during this build (mtime >= start_ts);
+      2. a .gba in the checkout that appeared/changed during this build;
+      3. newest .gba (with an explicit 'stale' warning in the result)."""
     if not base_path or not os.path.isdir(base_path):
         return {"found": False, "reason": "no checkout"}
-    roms = []
+    canonical = os.path.join(base_path, "pokeemerald.gba")
+    candidates = []
     for name in os.listdir(base_path):
         if name.endswith(".gba"):
             full = os.path.join(base_path, name)
-            roms.append((os.path.getmtime(full), full))
-    if not roms:
+            try:
+                candidates.append((os.path.getmtime(full), full))
+            except OSError:
+                continue
+    if not candidates:
         return {"found": False, "reason": "no .gba produced"}
-    _, rom = max(roms)
+    rom = None
+    stale = False
+    if start_ts is not None and os.path.isfile(canonical) \
+            and os.path.getmtime(canonical) >= start_ts:
+        rom = canonical
+    elif start_ts is not None:
+        fresh = [c for c in candidates if c[0] >= start_ts]
+        if fresh:
+            rom = max(fresh)[1]
+    if rom is None:
+        rom = max(candidates)[1]
+        stale = True
     size = os.path.getsize(rom)
     title = code = ""
     try:
@@ -147,8 +175,13 @@ def verify_rom(base_path: str) -> Dict[str, Any]:
                 "ascii", "replace")
     except OSError:
         pass
-    return {"found": True, "path": rom, "size": size, "title": title, "code": code,
-            "size_ok": size >= 16 * 1024 * 1024}
+    out = {"found": True, "path": rom, "size": size, "title": title, "code": code,
+           "size_ok": size >= 16 * 1024 * 1024}
+    if stale:
+        out["stale_guess"] = True
+        out["warning"] = ("No ROM was written during this build run; reporting the "
+                          "newest existing .gba instead.")
+    return out
 
 
 # ---------------------------------------------------------------------------

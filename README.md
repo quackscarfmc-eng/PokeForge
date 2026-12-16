@@ -1,5 +1,7 @@
 # PokéForge Desktop
 
+[Quickstart](docs/quickstart.md) · [Safety model](docs/safety.md) · [Compatibility](docs/compatibility.md) · [Changelog](CHANGELOG.md)
+
 A **native Python desktop application** — a full port of
 [quackscarfmc-eng/PokeForge](https://github.com/quackscarfmc-eng/PokeForge)
 (Next.js + Prisma web app) for creating custom Pokémon content in
@@ -27,6 +29,45 @@ only.
                                                     │   ROM (.gba) │
                                                     └──────────────┘
 ```
+
+## The safety core (v1.3 — reliability rework)
+
+Every finding of the December 2026 repository analysis is implemented:
+
+| analysis finding | what ships now |
+| --- | --- |
+| Non-transactional patching | A **central transaction manager** (PF-001..003): preflight → stage → validate → atomic `os.replace` → atomic DB commit, with rollback restoring the checkout byte-identically. Failure injection at every phase is part of the test suite (PF-010). |
+| Backup created after modification | The recovery-point backup — now a **versioned, hash-verified snapshot manifest covering every project-owned table** (PF-004) — is written *before* the first byte changes (PF-003), with restore preview + validated restoration. |
+| Config Center bypass | Config Center writes go through the same transaction API — one transaction per multi-header update; a **#if-aware parser** indexes conditional options and reports unsupported constructs instead of guessing them (PF-007/017). |
+| Destructive repairs | The `git checkout --` restore is **gone**. Repairs are classified safe / confirm / lossy; the default policy is **diagnostics-first** — lossy repairs are only ever recommendations with instructions (PF-005/006). |
+| Incomplete fingerprints | The **build manifest** hashes every input class: expansion revision + submodules, database *content*, config values, graphics assets, generated sources, generator version, toolchain version, build options (PF-008). |
+| Brittle anchors | A **structural compatibility framework** detects every anchor before patching; missing anchors are fatal `IncompatibleExpansion` reports, never silent appends (PF-009/011/012). |
+| ROM selection by mtime | Successful builds record the **exact artifact** (path + sha1 + header validation); the emulator launches that artifact (PF-028). |
+
+## Visual battle-mechanics authoring (PF-020..025)
+
+The **Mechanics Lab** turns battle behaviour into data you can see:
+
+- **Move effects** — structured flows (deal damage → chance gate → inflict
+  status → stat change → weather/terrain → recoil → multi-hit → switch out)
+  that generate pret-style battle scripts, with branch support, validation
+  of unsupported combinations and a live source preview.
+- **Abilities** — event triggers (switch-in, damage taken, move used,
+  end-of-turn, faint, weather/terrain change), each with its own flow.
+- **Statuses** — duration, tick timing, damage-over-time, restrictions.
+- **Items** — use contexts, consumption rules, on-use flows.
+- **Battle conditions** — custom field conditions with end-of-turn ticks.
+- **Advanced escape hatch** — every generated file documents its C hook
+  points; a `custom_c_hook` op marks where engine code is needed.
+
+## Project-to-project workflow (PF-029..031)
+
+- **Dependency Explorer** — the full reference graph; dangling references
+  and orphaned entities are surfaced *before* you delete or rename.
+- **Compare & Migrate** — per-table project diff + dry-run + audited
+  migration with id remapping and conflict handling.
+- **Complete bundles** — export/import now carries forms, config values,
+  mechanics graphs and graphics asset records.
 
 ## Features (full parity with the web app)
 
@@ -86,7 +127,9 @@ only.
   stopped build points at its log file.
 - **Ctrl+K command palette**, toasts, dark PokéForge-red theme.
 
-## Roadmap features (P0-P4, v1.2)
+## Roadmap features (P0-P4)
+
+(Original v1.2 roadmap plus the December 2026 analysis work — see [CHANGELOG.md](CHANGELOG.md) for the v1.3 reliability + mechanics rework.)
 
 Implemented from the capability audit & feature roadmap:
 
@@ -349,10 +392,31 @@ browsable in its entirety, buildable with `make`, revertible with git.
 
 ## Tests
 
+One gate for everything (`scripts/check.py` — exactly what CI runs):
+
 ```bash
-python3 tests/test_logic.py           # 43 tests: codegen, db, apply engine, build check, import/export
-python3 tests/test_smart_builder.py   # 15 tests: repair loop, streaming, cancellation, cross-thread DB
-xvfb-run -a python3 tests/test_gui_smoke.py   # GUI walk of all 15 views + screenshots (needs Xvfb)
+python3 scripts/check.py              # 15 suites: unit + integration + failure injection
+xvfb-run -a python3 tests/test_gui_smoke.py   # GUI walk of all 22 views + screenshots
+python3 scripts/rom_smoke.py           # structural ROM smoke test (PF-027)
+```
+
+The per-suite coverage:
+
+```text
+tests/test_logic.py                 43 tests: codegen, db, apply engine, build check, import/export
+tests/test_smart_builder.py         15 tests: repair loop, streaming, cancellation, cross-thread DB
+tests/test_transactions.py          12 tests: transaction manager + failure injection at EVERY phase (PF-010)
+tests/test_snapshots.py               5 tests: complete snapshots, tamper detection, full restore round-trip (PF-004)
+tests/test_compat.py                12 tests: structural detection, strict anchors, legacy rejection, pinned matrix (PF-009/013)
+tests/test_build_manifest.py        15 tests: every input class invalidates; exact ROM artifacts (PF-008/028)
+tests/test_repair_policy.py          7 tests: diagnostics-first repairs, quarantine, classifications (PF-005/006)
+tests/test_mechanics.py            25 tests: op library, graph validation, script gen, transactional apply (PF-020..025)
+tests/test_config_center.py          9 tests: transactional writes, #if-aware parser (PF-007/017)
+tests/test_integration_workflow.py    2 tests: full create/apply/edit/idempotence/delete/restore on every content type (PF-026)
+tests/test_workflow_tools.py        10 tests: deps, compare/migrate, bundles, plugins (PF-029/030/031/036)
+tests/test_roadmap.py               33 tests: sprite pipeline, forms, map index, emulator, incremental...
+tests/test_editors.py               11 tests: every editor dialog (Tk)
+tests/test_gui_smoke.py              1 walk: boots the real app, screenshots every view
 ```
 
 ## Project layout
@@ -364,20 +428,42 @@ pokeforge/
   codegen.py                port of src/lib/poke-codegen.ts (generators, validators, plans)
   db.py                     SQLite schema + repositories (new pythonic schema)
   seed.py                   demo data (port of scripts/seed.ts)
+  compat/                    expansion compatibility framework (PF-011..013)
+  plugins/                   plugin architecture (PF-036)
   services/
+    transactions.py         THE central transaction manager (PF-001..003)
+    atomic_io.py            atomic writes / two-phase deletes (PF-002)
+    generated_checks.py     structural validation of staged outputs (PF-014)
     projects.py             expansion cloning / version detection / checkouts
-    apply_engine.py         validate -> plan -> backup -> patch -> restore
-    build_check.py          real make + simulated consistency check
-    smart_builder.py        diagnose -> fix -> rebuild loop (the smart builder)
-    exporter.py             code bundles, data bundles, legacy importers
+    apply_engine.py         validate -> plan -> backup-first -> transactional patch
+    smart_builder.py        diagnose -> fix -> rebuild loop (diagnostics-first)
+    build_repair.py         classified repairs: safe / confirm / lossy (PF-006)
+    build_manifest.py       every build input, hashed (PF-008)
+    rom_validate.py         ROM artifact validation + exact selection (PF-027/028)
+    config_center.py        transactional config editor, honest parser (PF-007/017)
+    mechanics.py            visual battle-mechanics authoring (PF-020..025)
+    graphics.py             transactional sprite pipeline + asset removal
+    forms.py                form tables + transformation model (PF-024)
+    map_index.py            map index with parsed/malformed/missing diagnostics (PF-018)
+    effects_catalog.py      conditional effect availability (PF-019)
+    deps.py                 dependency explorer (PF-029)
+    project_tools.py        compare + migrate (PF-030)
+    external_tools.py       PoryMap / PoryScript / HMA (PF-033..035)
+    exporter.py             complete code + data bundles (PF-031)
   ui/
     app.py                  shell: sidebar, topbar, router, command palette
     theme.py                dark theme + portable font handling
     widgets.py              pokeball icon, toasts, badges, forms, plan viewer...
     project_picker.py       project manager + new-project wizard
     views/                  the 15 views
-build-linux.sh              Nuitka build script
-tests/                      logic + GUI smoke tests
+build-linux.sh              Nuitka build script (Linux)
+build-windows.ps1           Nuitka build script (Windows)
+build-macos.sh              Nuitka build script + .app bundle (macOS)
+scripts/check.py            the one test gate (exactly what CI runs)
+scripts/rom_smoke.py         ROM artifact + emulator smoke test
+docs/                       quickstart, safety model, compatibility, plugins, releases
+.github/workflows/          CI (tests + packaging + hygiene) and the release pipeline
+tests/                      15 suites incl. failure injection + the pinned fixture matrix
 ```
 
 ## Credits

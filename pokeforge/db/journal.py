@@ -33,7 +33,7 @@ class JournalMixin:
             self.conn.execute(
                 "DELETE FROM entity_journal WHERE id NOT IN"
                 " (SELECT id FROM entity_journal ORDER BY id DESC LIMIT 500)")
-            self.conn.commit()
+            self._commit()
         except sqlite3.Error:
             pass
 
@@ -88,7 +88,7 @@ class JournalMixin:
                 summary = None
             if summary:
                 self.conn.execute("DELETE FROM entity_journal WHERE id = ?", (row["id"],))
-            self.conn.commit()
+            self._commit()
             return summary
         finally:
             self._journaling = False

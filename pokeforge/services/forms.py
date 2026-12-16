@@ -20,6 +20,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional
 
+from ..compat import ensure_supported
 from . import apply_engine
 from ..db import Database
 from ..codegen import to_pascal_case
@@ -209,17 +210,102 @@ def _form_change_table_content(base_constant: str,
 
 
 def _write(path: str, text: str) -> None:
-    with open(path, "w", encoding="utf-8", errors="replace") as fh:
-        fh.write(text)
+    # kept for legacy script callers; production writes go through the
+    # transaction manager
+    from . import atomic_io
+    atomic_io.atomic_write(path, text)
+
+
+# ---------------------------------------------------------------------------
+# PF-024: advanced form transformation model
+# ---------------------------------------------------------------------------
+
+TRANSFORMATION_REVERSION = (
+    "revert_on_switch_out",   # standard Mega behaviour
+    "revert_end_of_battle",
+    "revert_after_turns",     # temporary transformation (needs duration_turns)
+    "revert_if_fainted",
+    "revert_if_weather",     # needs weather constant
+    "permanent",              # regional-style: no automatic reversion
+)
+
+
+def validate_transformation(model: Dict[str, Any]) -> List[str]:
+    """Validate the advanced transformation model of one form (PF-024)."""
+    issues: List[str] = []
+    reversion = model.get("reversion", "revert_on_switch_out")
+    if reversion not in TRANSFORMATION_REVERSION:
+        issues.append("ERROR: unknown reversion %r (known: %s)"
+                      % (reversion, ", ".join(TRANSFORMATION_REVERSION)))
+    if reversion == "revert_after_turns":
+        try:
+            turns = int(model.get("duration_turns", 0))
+            if not 1 <= turns <= 16:
+                issues.append("ERROR: duration_turns must be 1..16")
+        except (TypeError, ValueError):
+            issues.append("ERROR: duration_turns must be an integer")
+    if reversion == "revert_if_weather" and not (model.get("weather") or "").strip():
+        issues.append("ERROR: revert_if_weather needs a WEATHER_ constant")
+    if model.get("temporary") and reversion not in (
+            "revert_after_turns", "revert_if_fainted", "revert_if_weather"):
+        issues.append("ERROR: temporary transformations need a timed/conditional "
+                      "reversion (revert_after_turns / revert_if_fainted / "
+                      "revert_if_weather)")
+    return issues
+
+
+def transformation_notes(form: Dict[str, Any]) -> str:
+    """Human-readable summary of the transformation model, shown in the UI
+    and stored with the form."""
+    model = form.get("transformation") or {}
+    reversion = model.get("reversion", "revert_on_switch_out")
+    lines = ["transformation model (PF-024):",
+             "  trigger: %s" % (model.get("trigger") or "hold item (Mega-style)"),
+             "  reversion: %s" % reversion]
+    if reversion == "revert_after_turns":
+        lines.append("  duration: %s turn(s)" % model.get("duration_turns", "?"))
+    if reversion == "revert_if_weather":
+        lines.append("  while weather is: %s" % (model.get("weather") or "?"))
+    if model.get("temporary"):
+        lines.append("  temporary transformation: yes")
+    if model.get("revert_stats_restore") is False:
+        lines.append("  HP is NOT restored on revert (PP remains, vanilla-style)")
+    lines.append("  generated table: s%sFormChangeTable (form_change_tables.h)"
+                 % _pascal(form.get("species_constant", "SPECIES_")))
+    return "\n".join(lines)
+
+
+def set_form_transformation(db: Database, project_id: str, form_id: str,
+                            model: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate + persist the advanced transformation model for a form and
+    re-sync the engine tables."""
+    form = db.get_form(form_id)
+    if not form:
+        raise KeyError("form not found")
+    issues = validate_transformation(model)
+    blocking = [i for i in issues if i.startswith("ERROR:")]
+    if blocking:
+        raise ValueError("; ".join(blocking))
+    updated = db.update_form(form_id, {"transformation": model})
+    base_path = base_path_opt(db, project_id)
+    if base_path:
+        ensure_supported(base_path, "forms")
+        sync_form_tables(db, project_id, base_path, updated["species_constant"],
+                         updated.get("trigger_item") or "")
+    return updated
 
 
 def sync_form_tables(db: Database, project_id: str,
                      base_path: Optional[str], base_constant: str,
                      trigger_item: str = "") -> List[str]:
     """Marker-wrapped blocks in both form table headers; idempotent per
-    base species. Returns the list of files written."""
+    base species. Returns the list of files written.
+
+    Every write goes through the central transaction manager; the species
+    entry regeneration is staged into the SAME transaction."""
     if not base_path:
         return []
+    from . import generated_checks, transactions
     forms = db.list_forms(project_id, base_constant)
     trigger_items = {f["constant"]: trigger_item for f in forms}
     # per-form trigger item stored in metadata takes precedence
@@ -230,37 +316,40 @@ def sync_form_tables(db: Database, project_id: str,
     written: List[str] = []
     block_id = "forms-" + base_constant
 
-    rel = FORM_SPECIES_TABLES
-    path = os.path.join(base_path, rel)
-    if os.path.isfile(path):
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
-        text, _ = apply_engine.remove_block(text, block_id)
-        if forms:
-            content = _form_species_table_content(base_constant, forms)
-            text = apply_engine._append_block(
-                text, apply_engine.make_block(block_id, content))
-        _write(path, text)
-        written.append(rel)
+    tx = transactions.Transaction(
+        db, project_id, base_path,
+        "sync form tables for %s" % base_constant, category="forms")
 
-    rel = FORM_CHANGE_TABLES
-    path = os.path.join(base_path, rel)
-    if os.path.isfile(path):
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
-        text, _ = apply_engine.remove_block(text, block_id)
-        if forms:
-            content = _form_change_table_content(base_constant, forms,
-                                                 trigger_items)
-            text = apply_engine._append_block(
-                text, apply_engine.make_block(block_id, content))
-        _write(path, text)
-        written.append(rel)
+    for rel, make_content in (
+        (FORM_SPECIES_TABLES,
+         lambda: _form_species_table_content(base_constant, forms)),
+        (FORM_CHANGE_TABLES,
+         lambda: _form_change_table_content(base_constant, forms, trigger_items)),
+    ):
+        path = os.path.join(base_path, rel)
+        if os.path.isfile(path):
+            tx.require_file(rel)
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+            text, _ = apply_engine.remove_block(text, block_id)
+            if forms:
+                content = make_content()
+                text = apply_engine._append_block(
+                    text, apply_engine.make_block(block_id, content))
+            tx.stage_write(rel, text, required=True)
+            written.append(rel)
+    tx.add_validator(generated_checks.staged_files_validator(tx),
+                     "form table output validation")
 
-    # the generated species entry must reference the tables
+    # the generated species entry must reference the tables — staged into
+    # the same transaction so a failure rolls everything back
+    project = db.get_project(project_id) or {}
     try:
-        apply_engine.reapply_entity(db, project_id, "species", base_constant,
-                                    mode="update")
-    except Exception:
-        pass
+        apply_engine._patch_files_for_plan(
+            db, {"entity_type": "species", "mode": "update",
+                 "entity_constant": base_constant, "project_id": project_id},
+            base_path, project, tx=tx)
+        tx.commit()
+    except transactions.TransactionError:
+        pass  # the form metadata is still saved; the tables re-sync on apply
     return written

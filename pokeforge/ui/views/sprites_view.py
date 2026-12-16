@@ -179,8 +179,40 @@ class SpriteStudioView(tk.Frame):
         row.pack(fill="x", padx=10, pady=(2, 10))
         ttk.Button(row, text="Import PNG...",
                    command=lambda s=slot: self.on_import(s)).pack(side="left")
+        # complete asset backup AND restoration: removal is transactional too
+        if st.get("exists"):
+            ttk.Button(row, text="Remove",
+                       command=lambda s=slot: self.on_remove(s)).pack(
+                           side="left", padx=(6, 0))
 
     # ------------------------------------------------------------------ actions
+
+    def on_remove(self, slot: str):
+        """Remove one imported slot — files, declarations, DB fields and the
+        asset record all revert in ONE transaction (PF-015 restore side)."""
+        constant = self._species_constant()
+        if not constant or not self.base_path:
+            return
+        if not tk_messagebox.askyesno(
+                "Remove imported art",
+                "Remove the imported %s for %s?\n\nThe art files are deleted, the "
+                "symbol declarations are stripped from the graphics headers and "
+                "the species entry is regenerated — all in one transaction that "
+                "can be inspected in the transaction journal."
+                % (gfx_svc.SLOT_SPECS[slot]["label"], constant), parent=self):
+            return
+        try:
+            result = gfx_svc.remove_species_slot(
+                self.app.db, self.app.current_project_id, self.base_path,
+                constant, slot)
+        except Exception as e:
+            tk_messagebox.showerror("Remove failed",
+                                    "%s\n\nNothing was changed." % e,
+                                    parent=self)
+            return
+        self.app.toast("Removed %s (transactional)"
+                       % gfx_svc.SLOT_SPECS[slot]["label"], "success")
+        self.on_refresh()
 
     def on_import(self, slot: str):
         constant = self._species_constant()

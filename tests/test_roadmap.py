@@ -13,84 +13,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from pokeforge.db import Database
 from pokeforge.seed import seed_demo_project
+from fixture_builder import make_mini_checkout, make_rgba_png
 from pokeforge.services import (apply_engine, config_center, cries, effects_catalog,
                                 emulator, forms, graphics, incremental,
                                 map_index, smart_builder, templates, toolchain)
-
-MINI_CHECKOUT_FILES = {
-    "Makefile": "all:\n\t@echo fake\n",
-    "include/constants/species.h":
-        "#ifndef GUARD_CONSTANTS_SPECIES_H\n#define GUARD_CONSTANTS_SPECIES_H\n"
-        "#define SPECIES_BULBASAUR 1\n"
-        "#define SPECIES_CHARMANDER 4\n#endif\n",
-    "include/constants/battle_move_effects.h":
-        "#ifndef GUARD\n#define GUARD\nenum BattleMoveEffects {\n"
-        "    EFFECT_PLACEHOLDER,\n    EFFECT_HIT, // Plain damaging move\n"
-        "    EFFECT_SLEEP, // Puts the target to sleep\n"
-        "};\n#endif\n",
-    "include/constants/hold_effects.h":
-        "#ifndef GUARD\n#define GUARD\nenum HoldEffect {\n"
-        "    HOLD_EFFECT_NONE,\n    HOLD_EFFECT_RESTORE_HP, // Restores HP each turn\n};\n#endif\n",
-    "include/constants/cries.h":
-        "#ifndef GUARD\n#define GUARD\nenum PokemonCry {\n"
-        "    CRY_NONE,\n    CRY_BULBASAUR,\n    CRY_CHARMANDER,\n};\n#endif\n",
-    "include/config/battle.h":
-        "#ifndef GUARD\n#define GUARD\n"
-        "#define B_CRIT_CHANCE GEN_LATEST // Crit chance generation\n"
-        "#define B_SPLIT_EXP GEN_LATEST // Split experience\n#endif\n",
-    "include/config/overworld.h":
-        "#ifndef GUARD\n#define GUARD\n"
-        "#define OW_RUNNING_INDOORS FALSE // Allow running indoors\n#endif\n",
-    "src/data/pokemon/form_species_tables.h": "// form species tables\n",
-    "src/data/pokemon/form_change_tables.h": "// form change tables\n",
-    "src/data/graphics/pokemon.h": "// pokemon graphics\n",
-    "src/graphics.c":
-        "const u16 gMonIconPalettes[][16] =\n{\n"
-        '    INCGFX_U16("graphics/pokemon/icon_palettes/pal0.pal", ".gbapal"),\n'
-        '    INCGFX_U16("graphics/pokemon/icon_palettes/pal1.pal", ".gbapal"),\n};\n',
-}
-
-
-def make_mini_checkout(path):
-    os.makedirs(path, exist_ok=True)
-    for rel, content in MINI_CHECKOUT_FILES.items():
-        full = os.path.join(path, rel)
-        os.makedirs(os.path.dirname(full), exist_ok=True)
-        with open(full, "w") as f:
-            f.write(content)
-    # minimal map data for the map index
-    mapdir = os.path.join(path, "data", "maps", "Route101")
-    os.makedirs(mapdir, exist_ok=True)
-    with open(os.path.join(mapdir, "map.json"), "w") as f:
-        json.dump({"id": "MAP_ROUTE101", "name": "Route101",
-                   "region_map_section": "MAPSEC_ROUTE_101"}, f)
-    return path
-
-
-def make_rgba_png(width, height, n_colors, transparent=True):
-    import struct, zlib
-    rgba = bytearray()
-    palette = [(255, 0, 0), (0, 200, 60), (40, 80, 240), (255, 240, 0),
-               (200, 60, 200), (120, 120, 120), (250, 150, 60), (20, 200, 200)]
-    colors = palette[:n_colors]
-    for y in range(height):
-        for x in range(width):
-            if transparent and x == 0 and y == 0:
-                rgba += b"\x00\x00\x00\x00"
-                continue
-            r, g, b = palette[(x // 8 + y // 8) % len(colors)]
-            rgba += bytes((r, g, b, 255))
-    def chunk(t, p):
-        return struct.pack(">I", len(p)) + t + p + struct.pack(">I", zlib.crc32(t + p) & 0xFFFFFFFF)
-    raw = bytearray()
-    for y in range(height):
-        raw.append(0)
-        raw.extend(rgba[y * width * 4:(y + 1) * width * 4])
-    return (graphics._PNG_SIG
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(bytes(raw)))
-            + chunk(b"IEND", b""))
-
 
 class RoadmapBase(unittest.TestCase):
     def setUp(self):
@@ -157,10 +83,34 @@ class TestIncrementalBuild(RoadmapBase):
 class TestFixerPack(RoadmapBase):
     """F0.4: each injected breakage class is repaired automatically."""
 
-    def _ctx(self, base_path):
+    def _ctx(self, base_path, policy="all"):
         project = self.db.get_project(self.pid)
         return smart_builder._Ctx(self.db, self.pid, project, base_path,
-                                  lambda *a, **k: None)
+                                  lambda *a, **k: None,
+                                  repair_policy=policy)
+
+    def test_duplicate_constants_report_only_by_default(self):
+        """PF-006: duplicate renaming is CONFIRM class — never automatic."""
+        row = self.db.list_entities("species", self.pid)[0]
+        with self.db._lock:
+            self.db.conn.execute("DROP INDEX IF EXISTS uq_species_project_constant")
+            self.db.conn.execute(
+                "INSERT INTO species(id, project_id, constant_name, species_id,"
+                " species_name, types, catch_rate, exp_yield, gender_ratio,"
+                " egg_cycles, friendship, height, weight, cry_id, flags,"
+                " front_anim_id, back_anim_id, front_pic_width, front_pic_height,"
+                " back_pic_width, back_pic_height, created_at, updated_at)"
+                " VALUES('dup0002', ?, ?, 1999, 'Dup', '[]', 45, 64, 127, 20,"
+                " 70, 10, 250, 'CRY_BULBASAUR', '[]', 'ANIM_V_JOLT',"
+                " 'BACK_ANIM_VIBRATE', 64, 64, 64, 64, datetime('now'),"
+                " datetime('now'))", (self.pid, row["constant_name"]))
+            self.db.conn.commit()
+        ctx = self._ctx(self.checkout, policy="report")
+        repairs = smart_builder._fix_duplicate_constants(ctx)
+        self.assertEqual(repairs, [])
+        self.assertTrue(ctx.recommendations, "duplicate reported as a recommendation")
+        names = [r["constant_name"] for r in self.db.list_entities("species", self.pid)]
+        self.assertEqual(len(names), len(set(names)) + 1, "nothing was renamed")
 
     def test_duplicate_constants_renamed(self):
         # the schema enforces UNIQUE(project_id, constant_name); duplicates
@@ -204,12 +154,20 @@ class TestFixerPack(RoadmapBase):
         self.assertTrue(any("level" in r for r in repairs))
         fixed = self.db.get_entity("species", row["id"])
         self.assertEqual(fixed["learnset_moves"][0]["level"], 100)
-        # empty learnset gets a fallback
+        # empty learnset gets a fallback under the approving policy ...
         self.db.update_entity("species", row["id"], {"learnset_moves": []})
-        repairs = smart_builder._fix_learnset(self._ctx(self.checkout))
+        repairs = smart_builder._fix_learnset(self._ctx(self.checkout, policy="all"))
         self.assertTrue(any("empty learnset" in r for r in repairs))
         fixed = self.db.get_entity("species", row["id"])
         self.assertEqual(len(fixed["learnset_moves"]), 1)
+        # ... but the default diagnostics-first policy REPORTS it untouched
+        self.db.update_entity("species", row["id"], {"learnset_moves": []})
+        ctx = self._ctx(self.checkout, policy="report")
+        smart_builder._fix_learnset(ctx)
+        self.assertTrue(any("empty learnset" in r for r in ctx.recommendations))
+        fixed = self.db.get_entity("species", row["id"])
+        self.assertEqual(fixed["learnset_moves"], [],
+                         "report-only policy must not touch user data")
 
     def test_unknown_map_relocated(self):
         base_row = self.db.list_entities("encounters", self.pid)[0]
@@ -404,8 +362,9 @@ class TestFormSystem(RoadmapBase):
         self.assertEqual(self.db.list_forms(self.pid, constant), [])
 
     def test_form_change_types_parsed(self):
-        # the mini checkout has no form_change_types.h; returns []
-        self.assertEqual(forms.form_change_types(self.checkout), [])
+        # the shared fixture ships the FORM_CHANGE constants header
+        self.assertIn("FORM_CHANGE_BATTLE_MEGA_EVOLUTION_ITEM",
+                      forms.form_change_types(self.checkout))
 
 
 # ---------------------------------------------------------------------------
@@ -448,24 +407,46 @@ class TestMapIndex(RoadmapBase):
     """F2.2: map picker backed by data/maps + validation."""
 
     def test_index_and_validate(self):
-        n = map_index.refresh_index(self.db, self.pid, self.checkout)
-        self.assertEqual(n, 1)
+        report = map_index.refresh_index(self.db, self.pid, self.checkout)
+        # PF-018: parsed vs malformed vs missing are DISTINGUISHED
+        self.assertEqual(report["ok"], 1)                 # Route101 parses
+        self.assertEqual(report["missing"], 1)            # NoJson has no map.json
+        self.assertTrue(any("BrokenCave" in p["path"]
+                            for p in report["problems"]))
         self.assertTrue(map_index.is_known(self.db, self.pid, "MAP_ROUTE101"))
         self.assertFalse(map_index.is_known(self.db, self.pid, "MAP_NOWHERE"))
         self.assertEqual(map_index.unknown_labels(self.db, self.pid,
                                                   ["MAP_NOWHERE"]), ["MAP_NOWHERE"])
+        # a well-formed map is USABLE; a broken one is known-but-not-usable
+        self.assertTrue(map_index.is_usable(self.db, self.pid, "MAP_ROUTE101"))
+        summary = map_index.index_summary(self.db, self.pid)
+        self.assertEqual(summary["count"], report["count"])
+        self.assertEqual(summary["ok"], 1)
 
 
 class TestEmulator(RoadmapBase):
     """F3.1: latest-ROM detection + guarded launch."""
 
     def test_latest_rom(self):
-        self.assertIsNone(emulator.latest_rom(self.checkout))
+        # no ROM at all -> no path
+        res = emulator.latest_rom(self.db, self.pid, self.checkout)
+        self.assertFalse(res.get("path"))
         rom = os.path.join(self.checkout, "pokeemerald.gba")
         with open(rom, "wb") as f:
             f.write(b"\x00" * 1024)
-        found = emulator.latest_rom(self.checkout)
-        self.assertEqual(found, rom)
+        # no recorded artifact -> honest fallback with an explicit warning
+        res = emulator.latest_rom(self.db, self.pid, self.checkout)
+        self.assertEqual(res.get("path"), rom)
+        self.assertEqual(res.get("source"), "mtime-guess")
+        self.assertTrue(res.get("warning"))
+        # PF-028: a recorded build artifact ALWAYS wins over the guess
+        art = self.db.record_artifact(self.pid, rom_path=rom + ".published",
+                                      rom_sha1="x", rom_size=1024)
+        with open(rom + ".published", "wb") as f:
+            f.write(b"\x00" * 1024)
+        res = emulator.latest_rom(self.db, self.pid, self.checkout)
+        self.assertEqual(res.get("source"), "build-artifact")
+        self.assertEqual(res.get("path"), art["rom_path"])
 
     def test_launch_rejects_missing(self):
         res = emulator.launch("/no/such/emu", "/no/such/rom")

@@ -5,6 +5,18 @@
 # disk, wrapping every insertion in PokeForge marker comments so patches
 # stay idempotent and reversible.
 #
+# SAFETY MODEL (schema v4 reliability rework):
+#   * every file modification goes through the central transaction manager
+#     (services/transactions.py): preflight -> stage -> validate -> atomic
+#     replace -> DB ops, with automatic rollback (PF-001..003);
+#   * the backup row (full versioned snapshot manifest, PF-004) is created
+#     BEFORE the first byte of the checkout changes (PF-003);
+#   * the structural compatibility of the checkout is verified per feature
+#     BEFORE patching (compat.ensure_supported — PF-009/011/012); a missing
+#     anchor raises AnchorNotFound instead of appending blindly;
+#   * staged outputs pass structural generated-code validation before the
+#     commit (PF-014).
+#
 # Targets (rh-hideout/pokeemerald-expansion master, Dec 2026):
 #   species  -> include/constants/species.h (enum, between SPECIES_CUSTOM_*)
 #               src/data/pokemon/species_info/custom_pokeforge.h (+include)
@@ -34,9 +46,11 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from .. import codegen
+from ..compat import IncompatibleExpansion, ensure_supported
 from ..constants import STARTER_AREA_MAPS, WILD_MAP_BASE_LABELS
 from ..db import Database, row_to_camel
 from ..codegen import to_pascal_case
+from . import atomic_io, transactions
 from .patch_text import (MARKER_BEGIN, MARKER_END, _append_block,
                          _remove_marked, apply_block, apply_starter_area_distribution,
                          apply_starter_override, insert_after_line,
@@ -58,6 +72,31 @@ WILD_ENCOUNTERS_JSON = "src/data/wild_encounters.json"
 STARTER_CHOOSE_C = "src/starter_choose.c"
 TRAINERS_PARTY = "src/data/trainers.party"
 OPPONENTS_H = "include/constants/opponents.h"
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+
+class PlanBlocked(Exception):
+    pass
+
+
+class PlanApplyError(Exception):
+    """The transactional apply failed; the checkout is unchanged."""
+
+
+class MissingTarget(RuntimeError):
+    """A required target file disappeared between preflight and staging."""
+
+
+def _read(path: str) -> str:
+    return atomic_io.read_text(path)
+
+
+def _write(path: str, content: str) -> None:
+    atomic_io.atomic_write(path, content)
+
 
 # ---------------------------------------------------------------------------
 # Plan display: where generated code lands in the checkout
@@ -116,6 +155,20 @@ def file_map_for_entity(entity_type: str) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# Feature keys for the compatibility preflight
+# ---------------------------------------------------------------------------
+
+def _compat_features(entity_type: str, project: Dict[str, Any]) -> List[str]:
+    features = [{"species": "species", "move": "move", "type": "type",
+                 "ability": "ability", "item": "item", "status": "status",
+                 "encounters": "encounters", "trainers": "trainers",
+                 }.get(entity_type, entity_type)]
+    if entity_type == "species" and project.get("starter_area_distribution", 1):
+        features.append("starter_distribution")
+    return features
+
+
+# ---------------------------------------------------------------------------
 # Plan generation (dry run) — port of POST /api/plan
 # ---------------------------------------------------------------------------
 
@@ -125,8 +178,6 @@ _ENTITY_ALIASES = {
     "abilities": "ability", "items": "item", "statuses": "status",
     "encounters": "encounters", "trainers": "trainers",
 }
-
-
 
 
 def build_plan(
@@ -232,6 +283,13 @@ def build_plan(
                 codegen.ChangeStep("src/data/moves_info.h", "insert",
                                    "gMovesInfo[] entry", "medium", []),
             ]
+            if db.find_mechanic(project_id, "move_effect", entity_constant):
+                steps.append(codegen.ChangeStep(
+                    "src/data/battle_scripts/pokeforge_effects.s", "replace",
+                    "Custom battle script for the move's visual effect graph", "medium", []))
+                steps.append(codegen.ChangeStep(
+                    "include/constants/battle_move_effects.h", "insert",
+                    "EFFECT_ enum entry for the custom move effect", "low", []))
         elif entity_type == "type":
             entity_constant = str(data.get("constantName", ""))
             generated_code = codegen.generate_type_code(data, known_types)
@@ -258,9 +316,12 @@ def build_plan(
                                    "Enum entry before ABILITIES_COUNT_GEN9", "low", []),
                 codegen.ChangeStep("src/data/abilities.h", "insert",
                                    "gAbilitiesInfo[] entry (name + description)", "medium", []),
-                codegen.ChangeStep("battle logic (battle_*.c)", "insert",
-                                   "Ability behavior", "high", ["Manual C code required"]),
             ]
+            if db.find_mechanic(project_id, "ability", entity_constant):
+                steps.append(codegen.ChangeStep(
+                    "src/data/battle_scripts/pokeforge_effects.s", "replace",
+                    "Ability trigger script for the visual event model", "high",
+                    ["Generated battle-script; C hooks documented in the source preview"]))
         elif entity_type == "item":
             entity_constant = str(data.get("constantName", ""))
             generated_code = codegen.generate_item_code(data)
@@ -282,9 +343,12 @@ def build_plan(
             steps = [
                 codegen.ChangeStep("include/constants/battle.h", "insert",
                                    "Placeholder #define", "low", []),
-                codegen.ChangeStep("battle_util.c / battle_script_commands.c", "insert",
-                                   "Status logic", "high", ["Manual C code required"]),
             ]
+            if db.find_mechanic(project_id, "status", entity_constant):
+                steps.append(codegen.ChangeStep(
+                    "src/data/battle_scripts/pokeforge_effects.s", "replace",
+                    "Status tick/removal script for the functional status model",
+                    "high", []))
         else:
             raise ValueError("Unsupported entity type: %s" % entity_type)
 
@@ -298,104 +362,61 @@ def build_plan(
         generated_code=generated_code,
         is_blocked=bool(errors),
     )
+    # PF-036: plugin validation hooks — extra rules without forking
+    try:
+        from .. import plugins
+        extras = []
+        for result in plugins.manager().run_hook("validate_entity",
+                                                 entity_type, data or {}):
+            if isinstance(result, str):
+                extras.append(result)
+            elif isinstance(result, (list, tuple)):
+                extras.extend(str(r) for r in result)
+        for extra in extras:
+            if extra.startswith("error"):
+                plan.errors.append(extra)
+                plan.is_blocked = True
+            elif extra:
+                plan.warnings.append(extra)
+    except Exception:
+        pass  # plugins must never break plan creation
     plan_id = db.save_plan(project_id, plan)
     return plan, plan_id
 
 
 # ---------------------------------------------------------------------------
-# File patching primitives
+# Apply — port of POST /api/apply + transactional file patching
 # ---------------------------------------------------------------------------
-
-
-
-
-# ---------------------------------------------------------------------------
-# Apply — port of POST /api/apply + real file patching
-# ---------------------------------------------------------------------------
-
-
-class PlanBlocked(Exception):
-    pass
-
-
-def _read(path: str) -> str:
-    with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
-        return f.read()
-
-
-def _write(path: str, content: str) -> None:
-    with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
-        f.write(content)
-
-
-def apply_plan(
-    db: Database,
-    plan_id: str,
-    patch_files: bool = True,
-) -> Dict[str, Any]:
-    """Apply a change plan: snapshot backup, then (optionally) patch the
-    expansion checkout, then mark the plan applied."""
-    plan = db.get_plan(plan_id)
-    if not plan:
-        raise KeyError("Plan not found")
-    if plan["is_blocked"]:
-        raise PlanBlocked("Plan is blocked by errors — fix and re-plan")
-
-    project_id = plan["project_id"]
-    project = db.get_project(project_id)
-    base_path = (project or {}).get("base_path") if project else None
-
-    files_record: List[Dict[str, Any]] = []
-    warnings: List[str] = []
-
-    if patch_files and base_path and os.path.isdir(base_path):
-        result = _patch_files_for_plan(db, plan, base_path, project or {})
-        files_record = result["files"]
-        warnings.extend(result["warnings"])
-    elif patch_files:
-        warnings.append(
-            "No expansion checkout configured — change recorded in the database only. "
-            "Set a checkout path in Settings to patch files directly."
-        )
-
-    backup = db.create_backup(
-        project_id,
-        "Before applying %s %s %s" % (plan["mode"], plan["entity_type"], plan["entity_constant"]),
-        entity_type=plan["entity_type"],
-        entity_constant=plan["entity_constant"],
-        files=files_record,
-    )
-    db.mark_plan_applied(plan_id)
-
-    return {"ok": True, "backup": backup, "files": files_record, "warnings": warnings}
 
 
 class _Patcher:
-    """Collects before/after for every touched file."""
+    """Collects staged writes for every touched file (into the transaction).
 
-    def __init__(self, base_path: str):
+    Nothing is written to disk until the transaction commits; before-content
+    for each staged file lives in the transaction's snapshot."""
+
+    def __init__(self, tx: "transactions.Transaction", base_path: str):
+        self.tx = tx
         self.base_path = base_path
         self.files: List[Dict[str, Any]] = []
         self.warnings: List[str] = []
 
-    def read(self, rel: str) -> Optional[str]:
+    def read(self, rel: str) -> str:
         full = os.path.join(self.base_path, rel)
         if not os.path.isfile(full):
-            self.warnings.append("File not found in checkout, skipped: %s" % rel)
-            return None
+            # preflight (compat + transaction) guarantees required files; a
+            # missing file here is a race or a stale requirement list — fatal.
+            raise MissingTarget("file missing from the checkout during apply: %s" % rel)
         return _read(full)
 
-    def write(self, rel: str, after: str, before: Optional[str] = None) -> None:
-        if before is not None and after == before:
-            return
-        full = os.path.join(self.base_path, rel)
-        _write(full, after)
-        self.files.append({"path": rel, "before": before, "after": after})
+    def write(self, rel: str, after: str, before: Optional[str] = None,
+              required: bool = False) -> None:
+        changed = self.tx.stage_write(rel, after, required=required)
+        if changed:
+            self.files.append({"path": rel, "before": before, "after": after})
 
     def delete_file(self, rel: str, before: str) -> None:
-        full = os.path.join(self.base_path, rel)
-        if os.path.isfile(full):
-            os.remove(full)
+        if self.tx.stage_delete(rel):
             self.files.append({"path": rel, "before": before, "after": None})
 
 
@@ -463,8 +484,6 @@ def _regenerate_species_files(db: Database, project_id: str, p: _Patcher,
          '#include "data/pokemon/level_up_learnsets/custom_pokeforge.h"', "enum"),
     ]:
         before = p.read(rel)
-        if before is None:
-            continue
         after, _ = remove_block(before, "POKEFORGE_SPECIES")
         if constants:
             after = apply_block(after, "POKEFORGE_SPECIES", include_line, kind, pattern)
@@ -474,14 +493,13 @@ def _regenerate_species_files(db: Database, project_id: str, p: _Patcher,
 
 
 def _sync_generated_file(p: _Patcher, rel: str, content: str) -> None:
-    """Create/update (or remove when content is empty) a generated file."""
+    """Stage a create/update (or removal when content is empty) of a
+    generated file owned by PokeForge."""
     full = os.path.join(p.base_path, rel)
     if content:
-        os.makedirs(os.path.dirname(full), exist_ok=True)
         before = _read(full) if os.path.isfile(full) else None
         if before != content:
-            _write(full, content)
-            p.files.append({"path": rel, "before": before, "after": content})
+            p.write(rel, content, before)
     elif os.path.isfile(full):
         p.delete_file(rel, _read(full))
 
@@ -496,36 +514,36 @@ def _refresh_starter_area(db: Database, project_id: str, project: Dict[str, Any]
     # wild encounters (restore pristine starter-area slots, then overlay the
     # project's custom species; originals are persisted in the DB)
     before = p.read(WILD_ENCOUNTERS_JSON)
-    if before is not None:
-        try:
-            data = json.loads(before)
-            originals: Dict[str, List[Dict[str, Any]]] = {}
-            for map_label in STARTER_AREA_MAPS:
-                key = "wild_original:%s:%s" % (project_id, map_label)
-                stored = db.get_setting(key)
-                if stored:
-                    try:
-                        originals[map_label] = json.loads(stored)
-                    except (ValueError, TypeError):
-                        pass
-            data, captured = apply_starter_area_distribution(
-                data, constants,
-                {"MAP_ROUTE101": (2, 4), "MAP_ROUTE102": (3, 6), "MAP_ROUTE103": (4, 7)},
-                originals)
-            for map_label, slots in captured.items():
-                key = "wild_original:%s:%s" % (project_id, map_label)
-                if db.get_setting(key) is None:
-                    db.set_setting(key, json.dumps(slots))
-            after = json.dumps(data, indent=2) + "\n"
-            p.write(WILD_ENCOUNTERS_JSON, after, before)
-        except (ValueError, TypeError) as e:
-            p.warnings.append("Could not update wild encounters: %s" % e)
+    try:
+        data = json.loads(before)
+        originals: Dict[str, List[Dict[str, Any]]] = {}
+        for map_label in STARTER_AREA_MAPS:
+            key = "wild_original:%s:%s" % (project_id, map_label)
+            stored = db.get_setting(key)
+            if stored:
+                try:
+                    originals[map_label] = json.loads(stored)
+                except (ValueError, TypeError):
+                    pass
+        data, captured = apply_starter_area_distribution(
+            data, constants,
+            {"MAP_ROUTE101": (2, 4), "MAP_ROUTE102": (3, 6), "MAP_ROUTE103": (4, 7)},
+            originals)
+        for map_label, slots in captured.items():
+            key = "wild_original:%s:%s" % (project_id, map_label)
+            if db.get_setting(key) is None:
+                db.set_setting(key, json.dumps(slots))
+        after = json.dumps(data, indent=2) + "\n"
+        p.write(WILD_ENCOUNTERS_JSON, after, before)
+    except (ValueError, TypeError) as e:
+        raise MissingTarget(
+            "could not update wild encounters (the checkout's "
+            "%s is not valid JSON): %s" % (WILD_ENCOUNTERS_JSON, e))
 
     # starter bag
     before = p.read(STARTER_CHOOSE_C)
-    if before is not None:
-        after = apply_starter_override(before, constants)
-        p.write(STARTER_CHOOSE_C, after, before)
+    after = apply_starter_override(before, constants)
+    p.write(STARTER_CHOOSE_C, after, before)
 
 
 def _apply_species(db: Database, plan: Dict[str, Any], p: _Patcher,
@@ -534,13 +552,12 @@ def _apply_species(db: Database, plan: Dict[str, Any], p: _Patcher,
 
     # 1. enum entry in include/constants/species.h
     before = p.read("include/constants/species.h")
-    if before is not None:
-        after, _ = remove_block(before, constant)
-        if mode != "delete":
-            after = apply_block(
-                after, constant, "    %s," % constant, "enum",
-                pattern=r"^\s*SPECIES_CUSTOM_END,")
-        p.write("include/constants/species.h", after, before)
+    after, _ = remove_block(before, constant)
+    if mode != "delete":
+        after = apply_block(
+            after, constant, "    %s," % constant, "enum",
+            pattern=r"^\s*SPECIES_CUSTOM_END,")
+    p.write("include/constants/species.h", after, before)
 
     # 2. regenerate shared custom files (+ includes)
     exclude = constant if mode == "delete" else None
@@ -553,19 +570,17 @@ def _apply_species(db: Database, plan: Dict[str, Any], p: _Patcher,
 def _apply_move(plan: Dict[str, Any], p: _Patcher, data: Optional[Dict[str, Any]]) -> None:
     constant = plan["entity_constant"]
     before = p.read("include/constants/moves.h")
-    if before is not None:
-        after, _ = remove_block(before, constant)
-        if plan["mode"] != "delete":
-            after = apply_block(after, constant, "    %s," % constant, "enum",
-                                pattern=r"^\s*MOVES_COUNT_DYNAMAX,")
-        p.write("include/constants/moves.h", after, before)
+    after, _ = remove_block(before, constant)
+    if plan["mode"] != "delete":
+        after = apply_block(after, constant, "    %s," % constant, "enum",
+                            pattern=r"^\s*MOVES_COUNT_DYNAMAX,")
+    p.write("include/constants/moves.h", after, before)
     if plan["mode"] != "delete" and data:
         before = p.read("src/data/moves_info.h")
-        if before is not None:
-            after, _ = remove_block(before, constant)
-            after = apply_block(after, constant, codegen.move_info_entry(data),
-                                "array_entry")
-            p.write("src/data/moves_info.h", after, before)
+        after, _ = remove_block(before, constant)
+        after = apply_block(after, constant, codegen.move_info_entry(data),
+                            "array_entry")
+        p.write("src/data/moves_info.h", after, before)
 
 
 def _apply_type(db: Database, plan: Dict[str, Any], p: _Patcher, mode: str) -> None:
@@ -573,17 +588,14 @@ def _apply_type(db: Database, plan: Dict[str, Any], p: _Patcher, mode: str) -> N
 
     # 1. enum Type in include/constants/pokemon.h
     before = p.read("include/constants/pokemon.h")
-    if before is not None:
-        after, _ = remove_block(before, constant)
-        if mode != "delete":
-            after = apply_block(after, constant, "    %s," % constant, "enum",
-                                pattern=r"^\s*NUMBER_OF_MON_TYPES")
-        p.write("include/constants/pokemon.h", after, before)
+    after, _ = remove_block(before, constant)
+    if mode != "delete":
+        after = apply_block(after, constant, "    %s," % constant, "enum",
+                            pattern=r"^\s*NUMBER_OF_MON_TYPES")
+    p.write("include/constants/pokemon.h", after, before)
 
     # 2. types_info.h — effectiveness table + gTypesInfo entry
     before = p.read("src/data/types_info.h")
-    if before is None:
-        return
     after = before
 
     # gather all custom types from the DB
@@ -620,44 +632,38 @@ def _apply_type(db: Database, plan: Dict[str, Any], p: _Patcher, mode: str) -> N
 def _apply_ability(plan: Dict[str, Any], p: _Patcher, data: Optional[Dict[str, Any]]) -> None:
     constant = plan["entity_constant"]
     before = p.read("include/constants/abilities.h")
-    if before is not None:
-        after, _ = remove_block(before, constant)
-        if plan["mode"] != "delete":
-            after = apply_block(after, constant, "    %s," % constant, "enum",
-                                pattern=r"^\s*ABILITIES_COUNT_GEN9,")
-        p.write("include/constants/abilities.h", after, before)
+    after, _ = remove_block(before, constant)
+    if plan["mode"] != "delete":
+        after = apply_block(after, constant, "    %s," % constant, "enum",
+                            pattern=r"^\s*ABILITIES_COUNT_GEN9,")
+    p.write("include/constants/abilities.h", after, before)
     if plan["mode"] != "delete" and data:
         before = p.read("src/data/abilities.h")
-        if before is not None:
-            after, _ = remove_block(before, constant)
-            after = apply_block(after, constant, codegen.ability_entry(data),
-                                "array_entry")
-            p.write("src/data/abilities.h", after, before)
+        after, _ = remove_block(before, constant)
+        after = apply_block(after, constant, codegen.ability_entry(data),
+                            "array_entry")
+        p.write("src/data/abilities.h", after, before)
 
 
 def _apply_item(plan: Dict[str, Any], p: _Patcher, data: Optional[Dict[str, Any]]) -> None:
     constant = plan["entity_constant"]
     before = p.read("include/constants/items.h")
-    if before is not None:
-        after, _ = remove_block(before, constant)
-        if plan["mode"] != "delete":
-            after = apply_block(after, constant, "    %s," % constant, "enum",
-                                pattern=r"^\s*ITEMS_COUNT,")
-        p.write("include/constants/items.h", after, before)
+    after, _ = remove_block(before, constant)
+    if plan["mode"] != "delete":
+        after = apply_block(after, constant, "    %s," % constant, "enum",
+                            pattern=r"^\s*ITEMS_COUNT,")
+    p.write("include/constants/items.h", after, before)
     if plan["mode"] != "delete" and data:
         before = p.read("src/data/items.h")
-        if before is not None:
-            after, _ = remove_block(before, constant)
-            after = apply_block(after, constant, codegen.item_entry(data),
-                                "array_entry")
-            p.write("src/data/items.h", after, before)
+        after, _ = remove_block(before, constant)
+        after = apply_block(after, constant, codegen.item_entry(data),
+                            "array_entry")
+        p.write("src/data/items.h", after, before)
 
 
 def _apply_status(plan: Dict[str, Any], p: _Patcher, data: Optional[Dict[str, Any]]) -> None:
     constant = plan["entity_constant"]
     before = p.read("include/constants/battle.h")
-    if before is None:
-        return
     after, _ = remove_block(before, constant)
     if plan["mode"] != "delete":
         status_id = (data or {}).get("statusId") or 1
@@ -667,8 +673,6 @@ def _apply_status(plan: Dict[str, Any], p: _Patcher, data: Optional[Dict[str, An
     p.write("include/constants/battle.h", after, before)
 
 
-
-
 def _apply_trainers(db: Database, plan: Dict[str, Any], p: _Patcher) -> None:
     """Rebuild every PokeForge trainer block in src/data/trainers.party from
     the project's trainer rows, and register their ids in opponents.h."""
@@ -676,38 +680,58 @@ def _apply_trainers(db: Database, plan: Dict[str, Any], p: _Patcher) -> None:
     labels = [codegen.trainer_party_label(t) for t in rows]
 
     before = p.read(TRAINERS_PARTY)
-    if before is not None:
-        text = before
-        # strip every existing PokeForge party block
-        for label in set(re.findall(r"/\* PokeForge: (TRAINER_[A-Z0-9_]+) >>> \*/", text)):
-            text, _ = _remove_marked(
-                text,
-                PARTY_MARKER_BEGIN.format(constant=label),
-                PARTY_MARKER_END.format(constant=label),
-            )
-        # re-add blocks for current trainers
-        for t, label in zip(rows, labels):
-            block = "%s\n%s%s" % (
-                PARTY_MARKER_BEGIN.format(constant=label),
-                codegen.trainer_party_block(t),
-                PARTY_MARKER_END.format(constant=label),
-            )
-            if not text.endswith("\n"):
-                text += "\n"
-            text += "\n" + block + "\n"
-        p.write(TRAINERS_PARTY, text, before)
+    text = before
+    # strip every existing PokeForge party block
+    for label in set(re.findall(r"/\* PokeForge: (TRAINER_[A-Z0-9_]+) >>> \*/", text)):
+        text, _ = _remove_marked(
+            text,
+            PARTY_MARKER_BEGIN.format(constant=label),
+            PARTY_MARKER_END.format(constant=label),
+        )
+    # re-add blocks for current trainers
+    for t, label in zip(rows, labels):
+        block = "%s\n%s%s" % (
+            PARTY_MARKER_BEGIN.format(constant=label),
+            codegen.trainer_party_block(t),
+            PARTY_MARKER_END.format(constant=label),
+        )
+        if not text.endswith("\n"):
+            text += "\n"
+        text += "\n" + block + "\n"
+    p.write(TRAINERS_PARTY, text, before)
 
     # register the trainer ids in the (hand-maintained) opponents header
     before = p.read(OPPONENTS_H)
-    if before is not None:
-        after = sync_opponents_header(before, labels)
-        p.write(OPPONENTS_H, after, before)
+    after = sync_opponents_header(before, labels)
+    p.write(OPPONENTS_H, after, before)
+
+
+def _apply_mechanics(db: Database, plan: Dict[str, Any], p: _Patcher) -> None:
+    """Stage the battle-script files for any visual mechanics graph attached
+    to the entity being applied (PF-020..025). The mechanics module owns
+    generation; this only routes the write through the transaction."""
+    from . import mechanics
+    mech = db.find_mechanic(plan["project_id"],
+                            mechanics.KIND_FOR_ENTITY.get(plan["entity_type"], ""),
+                            plan["entity_constant"])
+    if not mech:
+        return
+    records = mechanics.stage_script_files(db, plan["project_id"], p.tx,
+                                            p.base_path)
+    p.files.extend(records)
 
 
 def _patch_files_for_plan(
     db: Database, plan: Dict[str, Any], base_path: str, project: Dict[str, Any],
+    tx: Optional["transactions.Transaction"] = None,
 ) -> Dict[str, Any]:
-    p = _Patcher(base_path)
+    """Stage every file change the plan needs into a transaction."""
+    own_tx = tx is None
+    if own_tx:
+        tx = transactions.Transaction(db, plan["project_id"], base_path,
+                                      "patch %s %s" % (plan["mode"], plan["entity_type"]),
+                                      category="apply")
+    p = _Patcher(tx, base_path)
     entity_type = plan["entity_type"]
     mode = plan["mode"]
 
@@ -740,16 +764,120 @@ def _patch_files_for_plan(
     elif entity_type == "encounters":
         rows = db.list_entities("encounters", plan["project_id"])
         before = p.read(WILD_ENCOUNTERS_JSON)
-        if rows and before is not None:
-            try:
-                merged = merge_wild_encounters(json.loads(before), rows)
-                p.write(WILD_ENCOUNTERS_JSON, json.dumps(merged, indent=2) + "\n", before)
-            except (ValueError, TypeError) as e:
-                p.warnings.append("Could not merge %s: %s" % (WILD_ENCOUNTERS_JSON, e))
+        if rows:
+            merged = merge_wild_encounters(json.loads(before), rows)
+            p.write(WILD_ENCOUNTERS_JSON, json.dumps(merged, indent=2) + "\n", before)
     elif entity_type == "trainers":
         _apply_trainers(db, plan, p)
 
-    return {"files": p.files, "warnings": p.warnings}
+    _apply_mechanics(db, plan, p)
+
+    if own_tx:
+        _add_structural_validators(tx, db, plan["project_id"], base_path)
+        tx.commit()
+    return {"files": p.files, "warnings": p.warnings, "tx": tx}
+
+
+def _add_structural_validators(tx: "transactions.Transaction", db: Database,
+                               project_id: str, base_path: str) -> None:
+    """PF-014: validate every staged output BEFORE any file is replaced."""
+    from . import generated_checks
+    tx.add_validator(generated_checks.staged_files_validator(tx),
+                     "generated-code structural validation")
+
+
+def apply_plan(
+    db: Database,
+    plan_id: str,
+    patch_files: bool = True,
+) -> Dict[str, Any]:
+    """Apply a change plan.
+
+    Order of operations (PF-003):
+      1. structural compatibility preflight for the plan's feature;
+      2. create the recovery-point backup row (full snapshot manifest)
+         BEFORE any checkout file changes;
+      3. stage all file modifications in a transaction, validate the staged
+         outputs, atomically replace, then run the deferred DB operations;
+      4. attach the actual file records to the backup row.
+
+    On ANY failure the transaction rolls every file back and raises
+    PlanApplyError; the checkout is unchanged (the pre-modification backup
+    remains as an audit record)."""
+    plan = db.get_plan(plan_id)
+    if not plan:
+        raise KeyError("Plan not found")
+    if plan["is_blocked"]:
+        raise PlanBlocked("Plan is blocked by errors — fix and re-plan")
+
+    project_id = plan["project_id"]
+    project = db.get_project(project_id)
+    base_path = (project or {}).get("base_path") if project else None
+
+    files_record: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    tx_info: Dict[str, Any] = {"state": "skipped"}
+
+    if patch_files and base_path and os.path.isdir(base_path):
+        # 1. compatibility preflight — missing anchors are fatal, never skips
+        for feature in _compat_features(plan["entity_type"], project or {}):
+            ensure_supported(base_path, feature)
+
+        # 2. recovery point BEFORE modification (full versioned snapshot)
+        backup = db.create_backup(
+            project_id,
+            "Before applying %s %s %s" % (plan["mode"], plan["entity_type"],
+                                          plan["entity_constant"]),
+            entity_type=plan["entity_type"],
+            entity_constant=plan["entity_constant"],
+            files=[],
+        )
+
+        # 3. transactional patching
+        tx = transactions.Transaction(
+            db, project_id, base_path,
+            "apply %s %s %s" % (plan["mode"], plan["entity_type"],
+                                plan["entity_constant"]),
+            category="apply")
+        try:
+            result = _patch_files_for_plan(db, plan, base_path, project or {}, tx=tx)
+            _add_structural_validators(tx, db, project_id, base_path)
+            tx.add_db_op(db.mark_plan_applied, plan_id)
+            tx.add_db_op(db.attach_backup_files, backup["id"], result["files"])
+            commit = tx.commit()
+            files_record = result["files"]
+            warnings.extend(result["warnings"])
+            tx_info = {"id": commit["id"], "state": "COMMITTED"}
+        except (transactions.TransactionError, IncompatibleExpansion,
+                MissingTarget) as e:
+            raise PlanApplyError(str(e)) from e
+    elif patch_files:
+        warnings.append(
+            "No expansion checkout configured — change recorded in the database only. "
+            "Set a checkout path in Settings to patch files directly."
+        )
+        backup = db.create_backup(
+            project_id,
+            "Before applying %s %s %s" % (plan["mode"], plan["entity_type"],
+                                          plan["entity_constant"]),
+            entity_type=plan["entity_type"],
+            entity_constant=plan["entity_constant"],
+            files=[],
+        )
+        db.mark_plan_applied(plan_id)
+    else:
+        backup = db.create_backup(
+            project_id,
+            "Before applying %s %s %s" % (plan["mode"], plan["entity_type"],
+                                          plan["entity_constant"]),
+            entity_type=plan["entity_type"],
+            entity_constant=plan["entity_constant"],
+            files=[],
+        )
+        db.mark_plan_applied(plan_id)
+
+    return {"ok": True, "backup": backup, "files": files_record,
+            "warnings": warnings, "transaction": tx_info}
 
 
 # ---------------------------------------------------------------------------
@@ -760,7 +888,7 @@ def _patch_files_for_plan(
 def restore_backup_files(db: Database, backup_id: str) -> Dict[str, Any]:
     """Revert file changes recorded in a backup. Only files whose current
     content still matches the recorded 'after' are reverted (user edits are
-    preserved)."""
+    preserved). Every write is atomic."""
     backup = db.get_backup(backup_id)
     if not backup:
         raise KeyError("Backup not found")
@@ -782,7 +910,7 @@ def restore_backup_files(db: Database, backup_id: str) -> Dict[str, Any]:
         current = _read(full)
         if current == after:
             if before is None:
-                os.remove(full)
+                atomic_io.atomic_delete(full)
             else:
                 _write(full, before)
             reverted.append(f["path"])
@@ -795,6 +923,7 @@ def restore_backup_files(db: Database, backup_id: str) -> Dict[str, Any]:
 # Smart-builder hooks — re-apply patches straight from the database, outside
 # the normal plan flow. All of these are idempotent: blocks are removed
 # before being re-added, and shared files are regenerated wholesale.
+# Every write is transactional (stage -> validate -> atomic replace).
 # ---------------------------------------------------------------------------
 
 def reapply_entity(
@@ -808,8 +937,7 @@ def reapply_entity(
 
     Used by the smart builder to regenerate drifted patches after a fix.
     For `trainers` and `encounters` the constant is ignored — those kinds
-    always rebuild every project row in one pass.
-    """
+    always rebuild every project row in one pass."""
     entity_type = _ENTITY_ALIASES.get(entity_type, entity_type)
     project = db.get_project(project_id) or {}
     base_path = project.get("base_path")
@@ -821,7 +949,14 @@ def reapply_entity(
         "entity_constant": constant,
         "project_id": project_id,
     }
-    return _patch_files_for_plan(db, plan, base_path, project)
+    try:
+        for feature in _compat_features(entity_type, project):
+            ensure_supported(base_path, feature)
+        return _patch_files_for_plan(db, plan, base_path, project)
+    except IncompatibleExpansion as e:
+        return {"files": [], "warnings": [str(e)]}
+    except transactions.TransactionError as e:
+        return {"files": [], "warnings": ["re-apply failed: %s" % e]}
 
 
 def resync_all_files(db: Database, project_id: str) -> Dict[str, Any]:
@@ -849,9 +984,11 @@ def resync_all_files(db: Database, project_id: str) -> Dict[str, Any]:
     return {"files": files, "warnings": warnings}
 
 
-def strip_orphan_marker_blocks(base_path: str) -> List[str]:
+def strip_orphan_marker_blocks(base_path: str,
+                               db: Optional[Database] = None,
+                               project_id: str = "") -> List[str]:
     """Remove PokeForge marker blocks that lost their closing (or opening)
-    marker — the result of hand edits or interrupted applies.
+    marker — the result of hand edits or interrupted applies — transactionally.
 
     Returns the list of stripped constants."""
     # insertion-run sentinels: upstream lines that legitimately follow a
@@ -876,6 +1013,7 @@ def strip_orphan_marker_blocks(base_path: str) -> List[str]:
         "src/data/trainers.party",
     }
     stripped: List[str] = []
+    touched: Dict[str, str] = {}
     for rel in targets:
         full = os.path.join(base_path, rel)
         if not os.path.isfile(full):
@@ -933,7 +1071,18 @@ def strip_orphan_marker_blocks(base_path: str) -> List[str]:
             out.append(line)
             i += 1
         if changed:
-            _write(full, "\n".join(out))
+            touched[rel] = "\n".join(out)
+    if touched and db and project_id:
+        tx = transactions.Transaction(db, project_id, base_path,
+                                      "strip orphan marker blocks",
+                                      category="repair")
+        for rel, content in touched.items():
+            tx.stage_write(rel, content, required=True)
+        _add_structural_validators(tx, db, project_id, base_path)
+        tx.commit()
+    elif touched:  # no DB context (standalone script use): atomic writes
+        for rel, content in touched.items():
+            _write(os.path.join(base_path, rel), content)
     return stripped
 
 
@@ -944,6 +1093,15 @@ def regenerate_species_files(db: Database, project_id: str) -> Dict[str, Any]:
     base_path = project.get("base_path")
     if not base_path or not os.path.isdir(base_path):
         return {"files": [], "warnings": ["No expansion checkout configured."]}
-    p = _Patcher(base_path)
-    _regenerate_species_files(db, project_id, p)
+    ensure_supported(base_path, "species")
+    tx = transactions.Transaction(db, project_id, base_path,
+                                  "regenerate custom species files",
+                                  category="apply")
+    p = _Patcher(tx, base_path)
+    try:
+        _regenerate_species_files(db, project_id, p)
+        _add_structural_validators(tx, db, project_id, base_path)
+        tx.commit()
+    except (transactions.TransactionError, IncompatibleExpansion) as e:
+        raise PlanApplyError(str(e)) from e
     return {"files": p.files, "warnings": p.warnings}

@@ -382,11 +382,14 @@ def _icon_palette_index(graphics_c_text: str, pascal: str) -> int:
     return len(entries)
 
 
-def _patch_graphics_header(base_path: str, pascal: str, folder: str,
+def _patch_graphics_header(tx, base_path: str, pascal: str, folder: str,
                            include_overworld: bool) -> List[str]:
-    """Marker-wrapped symbol declarations appended to pokemon.h."""
+    """Marker-wrapped symbol declarations appended to pokemon.h (staged
+    into the transaction — no direct writes)."""
+    from .patch_text import make_block
     rel = GRAPHICS_H
     path = os.path.join(base_path, rel)
+    tx.require_file(rel, "graphics symbol header")
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         text = f.read()
     block_id = "gfx-" + pascal
@@ -395,16 +398,19 @@ def _patch_graphics_header(base_path: str, pascal: str, folder: str,
     if not include_overworld:
         content = "\n".join(l for l in content.split("\n")
                             if "Overworld" not in l and "overworld" not in l)
-    text = apply_engine._append_block(text, apply_engine.make_block(block_id, content))
-    _write_checked(path, text)
+    text = apply_engine._append_block(text, make_block(block_id, content))
+    tx.stage_write(rel, text, required=True)
     return [rel]
 
 
-def _patch_icon_palette(base_path: str, pascal: str, folder: str) -> Tuple[List[str], int]:
+def _patch_icon_palette(tx, base_path: str, pascal: str,
+                       folder: str) -> Tuple[List[str], int]:
     """Append our icon palette entry to gMonIconPalettes (marker-wrapped,
     comments are legal inside an initializer list) and return its index."""
+    from .patch_text import make_block
     rel = GRAPHICS_C
     path = os.path.join(base_path, rel)
+    tx.require_file(rel, "graphics.c icon palettes")
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         text = f.read()
     block_id = "gfx-icon-palette-" + pascal
@@ -415,10 +421,10 @@ def _patch_icon_palette(base_path: str, pascal: str, folder: str) -> Tuple[List[
     if m:
         close = text.find("};", m.end())
         if close != -1:
-            block = apply_engine.make_block(
+            block = make_block(
                 block_id, _ICON_PAL_ENTRY.format(folder=folder))
             text = text[:close] + block + "\n" + text[close:]
-    _write_checked(path, text)
+    tx.stage_write(rel, text, required=True)
     return [rel], idx
 
 
@@ -464,8 +470,17 @@ def import_species_sprite(db, project_id: str, base_path: str,
                           png_bytes: bytes,
                           source_path: str = "") -> Dict[str, Any]:
     """Full pipeline for one slot. Returns a result dict with the written
-    files, palette and any DB updates applied."""
+    files, palette and any DB updates applied.
+
+    Every file modification runs through the central transaction manager
+    (stage -> validate -> atomic replace): a failed import leaves the
+    checkout byte-identical."""
+    from ..compat import IncompatibleExpansion, ensure_supported
     from ..db import row_to_camel
+    from . import generated_checks, transactions
+
+    ensure_supported(base_path, "graphics")
+
     pascal = _pascal_of(species_constant)
     folder = folder_of(species_constant)
     gfx_dir = os.path.join(base_path, "graphics", "pokemon", folder)
@@ -491,38 +506,49 @@ def import_species_sprite(db, project_id: str, base_path: str,
             with open(full, "rb") as f:
                 backups.append("%s=%s" % (name, hashlib.sha1(f.read()).hexdigest()[:12]))
 
+    tx = transactions.Transaction(
+        db, project_id, base_path,
+        "import %s sprite (%s)" % (species_constant, slot), category="graphics")
+
     written: List[str] = []
     png_out = encode_png_indexed(w, h, list(palette), indexes)
     png_name = spec["png"]
-    with open(os.path.join(gfx_dir, png_name), "wb") as f:
-        f.write(png_out)
-    written.append("graphics/pokemon/%s/%s" % (folder, png_name))
+    png_rel = "graphics/pokemon/%s/%s" % (folder, png_name)
+    tx.stage_write(png_rel, png_out, required=False)
+    written.append(png_rel)
 
+    pal_files: List[Tuple[str, Any]] = []
     if slot in ("front", "back", "icon", "overworld"):
         pal_name = ("normal" if slot == "front" else
                     "shiny" if slot == "back" else
                     "icon_palette" if slot == "icon" else "overworld_normal")
-        pal_path = os.path.join(gfx_dir, pal_name + ".pal")
-        write_jasc_pal(pal_path, palette)
-        written.append("graphics/pokemon/%s/%s.pal" % (folder, pal_name))
+        pal_files.append(("graphics/pokemon/%s/%s.pal" % (folder, pal_name),
+                          write_jasc_pal_bytes(palette)))
         if slot == "front":
-            write_jasc_pal(os.path.join(gfx_dir, "shiny.pal"), hue_shift(palette))
-            written.append("graphics/pokemon/%s/shiny.pal" % folder)
+            pal_files.append(("graphics/pokemon/%s/shiny.pal" % folder,
+                              write_jasc_pal_bytes(hue_shift(palette))))
         if slot == "overworld":
-            write_jasc_pal(os.path.join(gfx_dir, "overworld_shiny.pal"),
-                           hue_shift(palette))
-            written.append("graphics/pokemon/%s/overworld_shiny.pal" % folder)
+            pal_files.append(("graphics/pokemon/%s/overworld_shiny.pal" % folder,
+                              write_jasc_pal_bytes(hue_shift(palette))))
+    for rel, data in pal_files:
+        tx.stage_write(rel, data, required=False)
+        written.append(rel)
 
-    # patch the checkout headers (marker-wrapped, idempotent)
+    # patch the checkout headers (marker-wrapped, idempotent) — staged
     files: List[str] = []
     include_ow = True
-    files += _patch_graphics_header(base_path, pascal, folder, include_ow)
+    files += _patch_graphics_header(tx, base_path, pascal, folder, include_ow)
     icon_pal_idx = None
     if slot == "icon":
-        files_p, icon_pal_idx = _patch_icon_palette(base_path, pascal, folder)
+        files_p, icon_pal_idx = _patch_icon_palette(tx, base_path, pascal, folder)
         files += files_p
+    tx.add_validator(generated_checks.staged_files_validator(tx),
+                     "graphics output validation")
 
-    # repoint the species at the new symbols + real dimensions
+    # DB updates: species repoint + asset record + species entry re-apply
+    tx.add_db_op(db.record_graphics_asset, project_id, "species",
+                 species_constant, slot, source_path,
+                 [list(c) for c in palette], checksum)
     updates: Dict[str, Any] = {}
     if slot == "front":
         updates.update({"front_pic_symbol": "gMonFrontPic_" + pascal,
@@ -541,21 +567,132 @@ def import_species_sprite(db, project_id: str, base_path: str,
     if updates:
         row = db.find_by_constant("species", species_constant, project_id)
         if row:
-            db.update_entity("species", row["id"], updates)
+            before_fields = {k: row.get(k) for k in updates}
             try:
-                apply_engine.reapply_entity(db, project_id, "species",
-                                            species_constant, mode="update")
-            except Exception:
-                pass  # the header patching above already landed the art
-
-    db.record_graphics_asset(project_id, "species", species_constant, slot,
-                             source_path, [list(c) for c in palette], checksum)
+                # repoint BEFORE staging the species-entry regeneration, so
+                # the staged entry references the new symbols; on failure
+                # the fields are restored below
+                db.update_entity("species", row["id"], updates)
+                project = db.get_project(project_id) or {}
+                apply_engine._patch_files_for_plan(
+                    db, {"entity_type": "species", "mode": "update",
+                         "entity_constant": species_constant,
+                         "project_id": project_id},
+                    base_path, project, tx=tx)
+                commit = tx.commit()
+            except transactions.TransactionError:
+                db.update_entity("species", row["id"], before_fields)
+                raise
+        else:
+            commit = tx.commit()
+    else:
+        commit = tx.commit()
     return {
         "ok": True, "slot": slot, "species": species_constant,
         "pascal": pascal, "folder": folder, "size": (w, h),
         "colors": len(palette), "files": written, "backups": backups,
         "icon_pal_index": icon_pal_idx, "checksum": checksum,
+        "transaction": commit["id"],
     }
+
+
+def write_jasc_pal_bytes(palette) -> bytes:
+    """The JASC-PAL text format gbagfx consumes, as bytes."""
+    import io
+    buf = io.StringIO()
+    buf.write("JASC-PAL\r\n0100\r\n%d\r\n" % len(palette))
+    for c in palette:
+        buf.write("%d %d %d\r\n" % (c[0], c[1], c[2]))
+    return buf.getvalue().encode("ascii")
+
+
+def remove_species_slot(db, project_id: str, base_path: str,
+                        species_constant: str, slot: str) -> Dict[str, Any]:
+    """Complete, transactional asset REMOVAL for one slot (the restore side
+    of the import pipeline): deletes the imported files, strips the
+    marker-wrapped declarations, clears the species' graphics fields and
+    re-applies the generated species entry. Reversible, audited, and a
+    failure changes nothing."""
+    from ..compat import IncompatibleExpansion, ensure_supported
+    from . import generated_checks, transactions
+
+    ensure_supported(base_path, "graphics")
+    pascal = _pascal_of(species_constant)
+    folder = folder_of(species_constant)
+    spec = SLOT_SPECS.get(slot)
+    if spec is None:
+        raise SpriteError("unknown slot %s" % slot)
+
+    tx = transactions.Transaction(
+        db, project_id, base_path,
+        "remove %s sprite (%s)" % (species_constant, slot), category="graphics")
+    removed: List[str] = []
+
+    # 1. the imported files (created by us — required=False)
+    png_rel = "graphics/pokemon/%s/%s" % (folder, spec["png"])
+    if tx.stage_delete(png_rel):
+        removed.append(png_rel)
+    for pal in ({"front": ("normal", "shiny"), "back": ("shiny",),
+                "icon": ("icon_palette",), "overworld": (
+                    "overworld_normal", "overworld_shiny"),
+                "footprint": ()}.get(slot, ())):
+        rel = "graphics/pokemon/%s/%s.pal" % (folder, pal)
+        if tx.stage_delete(rel):
+            removed.append(rel)
+
+    # 2. symbol declarations in the graphics headers
+    for rel in (GRAPHICS_H, GRAPHICS_C):
+        if os.path.isfile(os.path.join(base_path, rel)):
+            with open(os.path.join(base_path, rel), "r",
+                      encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            for block_id in ("gfx-" + pascal, "gfx-icon-palette-" + pascal):
+                text, changed = apply_engine.remove_block(text, block_id)
+                if changed:
+                    tx.stage_write(rel, text, required=True)
+                    removed.append(rel)
+    tx.add_validator(generated_checks.staged_files_validator(tx),
+                     "graphics output validation")
+
+    # 3. DB: clear the species graphics fields, drop the asset record
+    row = db.find_by_constant("species", species_constant, project_id)
+    before_fields = None
+
+    def _drop_asset():
+        db.conn.execute(
+            "DELETE FROM graphics_assets WHERE project_id = ? AND"
+            " entity_kind = 'species' AND entity_constant = ? AND slot = ?",
+            (project_id, species_constant, slot))
+        db._commit()
+    try:
+        if row:
+            clear = {"front": {"front_pic_symbol": None, "front_pic_width": 64,
+                                "front_pic_height": 64},
+                     "back": {"back_pic_symbol": None, "back_pic_width": 64,
+                              "back_pic_height": 64},
+                     "icon": {"icon_symbol": None},
+                     "footprint": {"footprint_symbol": None},
+                     "overworld": {}}.get(slot, {})
+            before_fields = {k: row.get(k) for k in clear} or None
+            if clear:
+                db.update_entity("species", row["id"], clear)
+            # regenerate the species entry without the removed symbols —
+            # staged into the SAME transaction
+            project = db.get_project(project_id) or {}
+            apply_engine._patch_files_for_plan(
+                db, {"entity_type": "species", "mode": "update",
+                     "entity_constant": species_constant,
+                     "project_id": project_id},
+                base_path, project, tx=tx)
+        tx.add_db_op(_drop_asset)
+        commit = tx.commit()
+    except transactions.TransactionError:
+        if row and before_fields:
+            db.update_entity("species", row["id"], before_fields)
+        raise
+    del row
+    return {"ok": True, "slot": slot, "species": species_constant,
+            "removed": removed, "transaction": commit["id"]}
 
 
 def slot_status(db, project_id: str, base_path: str,
