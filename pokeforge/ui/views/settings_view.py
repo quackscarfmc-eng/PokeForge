@@ -486,7 +486,19 @@ class SettingsView(tk.Frame):
                 "starter_area_distribution": 1 if self.dist_var.get() else 0,
                 "emulator_path": self.vars["emulator_path"].get().strip() or None,
             }
+            old_base = (self.app.project or {}).get("base_path")
             self.app.db.update_project(self.app.current_project_id, fields)
+            # PF-101: changing the checkout in Settings re-pins the engine so
+            # the project stays reproducible (manual next-ID edits above are
+            # preserved — only the pin is refreshed, nothing is re-detected)
+            new_base = fields["base_path"]
+            if new_base and new_base != old_base:
+                try:
+                    from ...services import engine_lock
+                    engine_lock.record_lock(self.app.db,
+                                            self.app.current_project_id, new_base)
+                except Exception:
+                    pass  # pinning must never block saving Settings
             self.app.toast("Project updated", "success")
             self.app._refresh_topbar()
         except Exception as e:

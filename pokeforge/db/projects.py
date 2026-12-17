@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, List, Optional
 
 from .records import new_id, now_iso
@@ -31,7 +32,25 @@ class ProjectsMixin:
             (pid, name, description, base_path, expansion_version, ts, ts),
         )
         self._commit()
+        # PF-101: pin the engine revision the moment a checkout-based project
+        # is created (branch names are not reproducible dependencies)
+        if base_path and os.path.isdir(base_path):
+            try:
+                from ..services import engine_lock
+                engine_lock.record_lock(self, pid, base_path)
+            except Exception:
+                pass  # pinning must never block project creation; drift stays detectable
         return self.get_project(pid)
+
+    # columns that may legally be cleared: update_project treats an explicit
+    # None as "set to NULL" for these (clearing the expansion checkout in
+    # Settings must actually unbind it — the restore/skip flows and the
+    # crash-recovery scan key off a NULL base_path)
+    NULLABLE_FIELDS = {
+        "description", "base_path", "expansion_version", "emulator_path",
+        "engine_lock_json", "last_build_ok", "last_build_at",
+        "last_build_duration_ms",
+    }
 
     def update_project(self, project_id: str, fields: Dict[str, Any]) -> Dict[str, Any]:
         allowed = {
@@ -41,12 +60,19 @@ class ProjectsMixin:
             # F3.1 emulator launcher + F0.3 build bookkeeping
             "emulator_path", "last_build_ok", "last_build_at",
             "last_build_duration_ms",
+            # PF-101 engine pin (explicit migrations only)
+            "engine_lock_json",
         }
         sets, params = [], []
         for k, v in fields.items():
-            if k in allowed and v is not None:
-                sets.append("%s = ?" % k)
-                params.append(v)
+            if k not in allowed:
+                continue
+            # None on a nullable column clears it; None on a required column
+            # (e.g. an int counter) is rejected rather than corrupting the row
+            if v is None and k not in self.NULLABLE_FIELDS:
+                continue
+            sets.append("%s = ?" % k)
+            params.append(v)
         if sets:
             sets.append("updated_at = ?")
             params.append(now_iso())

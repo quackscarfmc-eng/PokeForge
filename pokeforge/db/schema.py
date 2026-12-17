@@ -6,9 +6,9 @@
 # Pure schema/field-map data: no imports needed.
 
 APP_NAME = "PokeForge"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # ---------------------------------------------------------------------------
 # Schema
@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS projects (
     next_item_id INTEGER NOT NULL DEFAULT 5001,
     next_status_id INTEGER NOT NULL DEFAULT 8,
     starter_area_distribution INTEGER NOT NULL DEFAULT 1,
+    -- schema v5 (PF-101): the pinned engine revision lock recorded at
+    -- project creation (repo URL, commit SHA, submodule SHAs, profile,
+    -- generator version, toolchain lock) — see services/engine_lock.py
+    engine_lock_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -287,6 +291,9 @@ CREATE TABLE IF NOT EXISTS change_plans (
     generated_code TEXT,
     summary TEXT,
     is_blocked INTEGER NOT NULL DEFAULT 0,
+    -- PF-105 source conflict guard: SHA-256 of every target file when the
+    -- plan was created; apply re-verifies + refuses on external drift
+    before_hashes_json TEXT NOT NULL DEFAULT '{}',
     applied_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -451,6 +458,13 @@ CREATE TABLE IF NOT EXISTS transactions (
     files_json TEXT NOT NULL DEFAULT '[]',
     hashes_json TEXT NOT NULL DEFAULT '{}',
     error TEXT,
+    -- schema v5 (Phase 0 crash recovery): what startup recovery did with
+    -- an unresolved transaction; `resolved` stays 0 until the user
+    -- acknowledges the recovery report in the Recovery Centre
+    resolved INTEGER NOT NULL DEFAULT 1,
+    recovered_state TEXT,
+    recovery_notes TEXT,
+    resolved_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

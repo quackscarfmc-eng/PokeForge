@@ -1,0 +1,399 @@
+{
+ "features": {
+  "ability": {
+   "requirements": [
+    {
+     "description": "ability enum header",
+     "file": "include/constants/abilities.h",
+     "key": "abilities.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "enum insertion anchor before ABILITIES_COUNT_GEN9",
+     "file": "include/constants/abilities.h",
+     "key": "abilities.h:count",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "^\\s*ABILITIES_COUNT_GEN9,"
+    },
+    {
+     "description": "gAbilitiesInfo table",
+     "file": "src/data/abilities.h",
+     "key": "abilities_info.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "the array initializer the new entry is inserted into",
+     "file": "src/data/abilities.h",
+     "key": "abilities_info.h:close",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "\\n};"
+    }
+   ],
+   "state": "supported"
+  },
+  "config": {
+   "requirements": [
+    {
+     "description": "expansion config headers directory",
+     "file": "include/config",
+     "key": "config_dir",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    }
+   ],
+   "state": "supported"
+  },
+  "encounters": {
+   "requirements": [
+    {
+     "description": "wild encounter tables the encounter rows merge into",
+     "file": "src/data/wild_encounters.json",
+     "key": "wild_encounters.json",
+     "kind": "json_group",
+     "optional": false,
+     "pattern": "wild_encounter_groups"
+    },
+    {
+     "description": "the for_maps group entries (per-map land/water/fishing tables)",
+     "file": "src/data/wild_encounters.json",
+     "key": "wild_encounters.json:for_maps",
+     "kind": "json_group",
+     "optional": false,
+     "pattern": "for_maps"
+    }
+   ],
+   "state": "supported"
+  },
+  "forms": {
+   "requirements": [
+    {
+     "description": "form species id tables",
+     "file": "src/data/pokemon/form_species_tables.h",
+     "key": "form_species_tables.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "form change tables",
+     "file": "src/data/pokemon/form_change_tables.h",
+     "key": "form_change_tables.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "FORM_CHANGE_* constants",
+     "file": "include/constants/form_change_types.h",
+     "key": "form_change_types.h",
+     "kind": "file",
+     "optional": true,
+     "pattern": ""
+    }
+   ],
+   "state": "supported"
+  },
+  "graphics": {
+   "requirements": [
+    {
+     "description": "pokemon graphics symbol registrations",
+     "file": "src/data/graphics/pokemon.h",
+     "key": "pokemon_gfx.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "the icon palette table the icon import registers into",
+     "file": "src/graphics.c",
+     "key": "graphics.c:iconpalettes",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "gMonIconPalettes"
+    }
+   ],
+   "state": "supported"
+  },
+  "item": {
+   "requirements": [
+    {
+     "description": "item enum header",
+     "file": "include/constants/items.h",
+     "key": "items.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "enum insertion anchor before ITEMS_COUNT",
+     "file": "include/constants/items.h",
+     "key": "items.h:count",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "^\\s*ITEMS_COUNT,"
+    },
+    {
+     "description": "gItemsInfo table",
+     "file": "src/data/items.h",
+     "key": "items_table.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "the array initializer the new entry is inserted into",
+     "file": "src/data/items.h",
+     "key": "items_table.h:close",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "\\n};"
+    }
+   ],
+   "state": "supported"
+  },
+  "maps": {
+   "requirements": [
+    {
+     "description": "map directory parsed by the map index",
+     "file": "data/maps",
+     "key": "maps_dir",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    }
+   ],
+   "state": "read_only"
+  },
+  "mechanics": {
+   "requirements": [
+    {
+     "description": "the effect -> battle-script table a custom move effect registers into",
+     "file": "src/battle_scripts.c|src/battle_script_commands.c|src/data/battle_scripts.c",
+     "key": "battle_scripts_effects_table",
+     "kind": "symbol",
+     "optional": false,
+     "pattern": "gBattleScriptsForMoveEffects"
+    },
+    {
+     "description": "EFFECT_* enum header",
+     "file": "include/constants/battle_move_effects.h",
+     "key": "battle_move_effects.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "move constants (script table references the effect)",
+     "file": "include/constants/moves.h",
+     "key": "moves.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    }
+   ],
+   "state": "supported"
+  },
+  "move": {
+   "requirements": [
+    {
+     "description": "move enum header",
+     "file": "include/constants/moves.h",
+     "key": "moves.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "enum insertion anchor before MOVES_COUNT_DYNAMAX",
+     "file": "include/constants/moves.h",
+     "key": "moves.h:count",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "^\\s*MOVES_COUNT_DYNAMAX,"
+    },
+    {
+     "description": "gMovesInfo table",
+     "file": "src/data/moves_info.h",
+     "key": "moves_info.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "the array initializer the new entry is inserted into",
+     "file": "src/data/moves_info.h",
+     "key": "moves_info.h:close",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "\\n};"
+    }
+   ],
+   "state": "supported"
+  },
+  "species": {
+   "requirements": [
+    {
+     "description": "species enum header",
+     "file": "include/constants/species.h",
+     "key": "species.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "SPECIES_CUSTOM_START/END enum range for custom species",
+     "file": "include/constants/species.h",
+     "key": "species.h:custom-range",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "SPECIES_CUSTOM_END,"
+    },
+    {
+     "description": "species info table aggregator",
+     "file": "src/data/pokemon/species_info.h",
+     "key": "species_info.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "anchor include line after which custom species info is added",
+     "file": "src/data/pokemon/species_info.h",
+     "key": "species_info.h:include",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "#include \"species_info/gen_9_families\\.h\""
+    },
+    {
+     "description": "anchor include line for the custom learnsets include",
+     "file": "src/pokemon.c",
+     "key": "pokemon.c:learnsets",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "#include \"data/pokemon/teachable_learnsets\\.h\""
+    },
+    {
+     "description": "move constants (learnset validation)",
+     "file": "include/constants/moves.h",
+     "key": "moves.h",
+     "kind": "file",
+     "optional": true,
+     "pattern": ""
+    }
+   ],
+   "state": "supported"
+  },
+  "starter_distribution": {
+   "requirements": [
+    {
+     "description": "the wild encounter tables the starter-area distribution merges into",
+     "file": "src/data/wild_encounters.json",
+     "key": "wild_encounters.json",
+     "kind": "json_group",
+     "optional": false,
+     "pattern": "wild_encounter_groups"
+    },
+    {
+     "description": "the starter-bag array the starter override rewrites",
+     "file": "src/starter_choose.c",
+     "key": "starter_choose.c",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "sStarterMon\\[STARTER_MON_COUNT\\]"
+    }
+   ],
+   "state": "supported"
+  },
+  "status": {
+   "requirements": [
+    {
+     "description": "battle constants the status define appends to",
+     "file": "include/constants/battle.h",
+     "key": "battle.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    }
+   ],
+   "state": "supported"
+  },
+  "trainers": {
+   "requirements": [
+    {
+     "description": "trainerproc party definitions",
+     "file": "src/data/trainers.party",
+     "key": "trainers.party",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "trainer id defines",
+     "file": "include/constants/opponents.h",
+     "key": "opponents.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "the trainer-count defines the registration bumps",
+     "file": "include/constants/opponents.h",
+     "key": "opponents.h:counts",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "#define TRAINERS_COUNT_EMERALD\\s+\\d+"
+    }
+   ],
+   "state": "supported"
+  },
+  "type": {
+   "requirements": [
+    {
+     "description": "enum Type header",
+     "file": "include/constants/pokemon.h",
+     "key": "pokemon.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "enum Type insertion anchor before NUMBER_OF_MON_TYPES",
+     "file": "include/constants/pokemon.h",
+     "key": "pokemon.h:count",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "^\\s*NUMBER_OF_MON_TYPES"
+    },
+    {
+     "description": "type info + effectiveness tables",
+     "file": "src/data/types_info.h",
+     "key": "types_info.h",
+     "kind": "file",
+     "optional": false,
+     "pattern": ""
+    },
+    {
+     "description": "the effectiveness matrix the custom type columns extend",
+     "file": "src/data/types_info.h",
+     "key": "types_info.h:table",
+     "kind": "regex",
+     "optional": false,
+     "pattern": "gTypeEffectivenessTable\\[NUMBER_OF_MON_TYPES\\]\\[NUMBER_OF_MON_TYPES\\]"
+    }
+   ],
+   "state": "supported"
+  }
+ },
+ "generator": "pokeforge.compat.capability_matrix",
+ "notes": "The layout the current apply engine targets. Supported end-to-end by the pinned fixture matrix in tests.",
+ "profile_id": "expansion-master-2026-12",
+ "profile_label": "pokeemerald-expansion master (Dec 2026 family, 1.7+)",
+ "schema": 1
+}

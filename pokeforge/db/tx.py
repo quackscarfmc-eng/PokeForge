@@ -8,11 +8,19 @@ from typing import Any, Dict, List, Optional
 
 from .records import new_id, now_iso
 
+# states after which recovery must ROLL FORWARD (the database commit marker
+# was durably reached inside the deferred SQLite transaction)
+_ROLL_FORWARD_STATES = ("DB_COMMITTED", "COMMITTED")
+_UNRESOLVED_STATES = ("PREPARING", "VALIDATING", "PREPARED", "COMMITTING",
+                      "FILES_APPLIED", "DB_COMMITTED", "ROLLING_BACK")
+
 
 class TxAuditMixin:
     """Rows for the central transaction manager (PF-001) and the exact build
     artifacts (PF-028). Journaling is best-effort: a failure here must never
-    block the transaction itself."""
+    block the transaction itself — EXCEPT the DB_COMMITTED marker, which is
+    critical (it is the durable roll-forward decision point and commits
+    atomically with the deferred database operations)."""
 
     # -- transactions journal ------------------------------------------------
 
@@ -33,8 +41,14 @@ class TxAuditMixin:
         )
         self._commit()
 
-    def update_transaction(self, tx_id: str, fields: Dict[str, Any]) -> None:
-        allowed = ("state", "state_history_json", "files_json", "hashes_json", "error")
+    def update_transaction(self, tx_id: str, fields: Dict[str, Any],
+                           _deferred_critical: bool = False) -> None:
+        """Update a transaction row. `_deferred_critical=True` is used ONLY
+        for the DB_COMMITTED marker inside the deferred SQLite transaction:
+        failures propagate (never swallowed) so the marker cannot silently
+        fail while the operations commit."""
+        allowed = ("state", "state_history_json", "files_json", "hashes_json",
+                   "error", "resolved", "recovered_state", "recovery_notes")
         sets, params = ["updated_at = ?"], [now_iso()]
         for k, v in fields.items():
             if k in allowed:
@@ -45,15 +59,65 @@ class TxAuditMixin:
             "UPDATE transactions SET %s WHERE id = ?" % ", ".join(sets), params)
         self._commit()
 
+    def mark_transaction_resolved(self, tx_id: str, notes: str = "") -> None:
+        """Acknowledge a recovered transaction in the Recovery Centre."""
+        self.conn.execute(
+            "UPDATE transactions SET resolved = 1, resolved_at = ?,"
+            " recovery_notes = ? WHERE id = ?",
+            (now_iso(), notes, tx_id))
+        self._commit()
+
+    def set_transaction_recovery(self, tx_id: str, state: str,
+                                 notes: str = "") -> None:
+        """Record what startup recovery did with an unresolved transaction
+        (the row stays `resolved = 0` until the user acknowledges it)."""
+        self.conn.execute(
+            "UPDATE transactions SET recovered_state = ?, recovery_notes = ?,"
+            " updated_at = ? WHERE id = ?",
+            (state, notes, now_iso(), tx_id))
+        self._commit()
+
     def list_transactions(self, project_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         rows = self._query(
             "SELECT * FROM transactions WHERE project_id = ?"
             " ORDER BY created_at DESC LIMIT ?", (project_id, limit))
         for r in rows:
-            r["state_history"] = json.loads(r.pop("state_history_json") or "[]")
-            r["files"] = json.loads(r.pop("files_json") or "[]")
-            r["hashes"] = json.loads(r.pop("hashes_json") or "{}")
+            self._hydrate_tx_row(r)
         return rows
+
+    def get_transaction(self, tx_id: str) -> Optional[Dict[str, Any]]:
+        row = self._query_one("SELECT * FROM transactions WHERE id = ?", (tx_id,))
+        if row:
+            self._hydrate_tx_row(row)
+        return row
+
+    def list_unresolved_transactions(self, project_id: str) -> List[Dict[str, Any]]:
+        """Rows whose state is non-terminal: the crash-recovery scan owns
+        these (startup + apply preflight)."""
+        rows = self._query(
+            "SELECT * FROM transactions WHERE project_id = ? AND state IN"
+            " (%s) ORDER BY created_at" % ",".join("?" * len(_UNRESOLVED_STATES)),
+            (project_id, *_UNRESOLVED_STATES))
+        for r in rows:
+            self._hydrate_tx_row(r)
+        return rows
+
+    def list_unacknowledged_recoveries(self, project_id: str) -> List[Dict[str, Any]]:
+        """Transactions startup recovery resolved automatically but the user
+        has not acknowledged yet (recovery report stays visible)."""
+        rows = self._query(
+            "SELECT * FROM transactions WHERE project_id = ?"
+            " AND resolved = 0 AND recovered_state IS NOT NULL"
+            " ORDER BY created_at DESC", (project_id,))
+        for r in rows:
+            self._hydrate_tx_row(r)
+        return rows
+
+    @staticmethod
+    def _hydrate_tx_row(r: Dict[str, Any]) -> None:
+        r["state_history"] = json.loads(r.pop("state_history_json") or "[]")
+        r["files"] = json.loads(r.pop("files_json") or "[]")
+        r["hashes"] = json.loads(r.pop("hashes_json") or "{}")
 
     # -- build artifacts ------------------------------------------------------
 

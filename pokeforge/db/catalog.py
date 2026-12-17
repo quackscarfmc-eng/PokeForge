@@ -152,6 +152,19 @@ class CatalogMixin:
                 r["palette"] = None
         return rows
 
+    def list_all_graphics_assets(self, project_id: str) -> List[Dict[str, Any]]:
+        """Every graphics asset of a project (PF-104: the .pforge exporter
+        walks them to bundle the source files)."""
+        rows = self._query(
+            "SELECT * FROM graphics_assets WHERE project_id = ?"
+            " ORDER BY entity_constant, slot", (project_id,))
+        for r in rows:
+            try:
+                r["palette"] = json.loads(r.pop("palette_json") or "null")
+            except ValueError:
+                r["palette"] = None
+        return rows
+
     def replace_config_options(self, project_id: str,
                                rows: List[Dict[str, Any]]) -> int:
         self.conn.execute("DELETE FROM config_options WHERE project_id = ?",

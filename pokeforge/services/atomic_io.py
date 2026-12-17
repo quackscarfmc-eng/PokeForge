@@ -50,6 +50,12 @@ def write_bytes_synced(path: str, data: bytes) -> None:
         os.fsync(f.fileno())
 
 
+def fsync_dir(path: str) -> None:
+    """Public wrapper: best-effort directory fsync so directory entries
+    (renames, creations) are durable."""
+    _fsync_dir(path)
+
+
 def _fsync_dir(path: str) -> None:
     """Best-effort directory fsync so the rename itself is durable."""
     try:

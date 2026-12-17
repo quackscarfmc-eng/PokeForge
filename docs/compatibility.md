@@ -1,68 +1,64 @@
-# Expansion compatibility
+# Compatibility (generated — do not edit by hand)
 
-PokeForge targets **rh-hideout/pokeemerald-expansion** (the master family
-as of December 2026, 1.7+). It never guesses a source layout: before any
-apply it structurally verifies the anchors that feature needs.
+This file is GENERATED from `pokeforge/compat/profiles.py` + the declared capability matrix (`pokeforge/compat/capability_matrix.py`) by `scripts/gen_compat_docs.py`; the docs-consistency gate (PF-108) fails the build when it drifts.
 
-## Supported profiles
+PokeForge never infers support from a version string. Every feature below is verified STRUCTURALLY against the actual checkout before any patch: files, insertion anchors, symbols and JSON groups. A feature can therefore report `unsupported` on a checkout whose overall profile is supported — the report always names the exact missing anchor.
 
-| profile | layout | status |
-| --- | --- | --- |
-| `expansion-master-2026-12` | `SPECIES_CUSTOM_START/END` range, `species_info/gen_9_families.h`, `MOVES_COUNT_DYNAMAX`, `gBattleScriptsForMoveEffects` | fully supported; exercised by the pinned test fixtures |
-| `expansion-legacy-1.6` | older enum/table layouts | **detected, not patched** — applies are rejected with a compatibility report instead of guessing |
+## Feature states
 
-## How detection works
+| state | meaning |
+|---|---|
+| `supported` | write enabled — every required anchor verified |
+| `read_only` | PokeForge inspects/indexes, never patches |
+| `unsupported` | known incompatible / required anchors missing |
+| `unknown` | not validated — PokeForge refuses to guess |
 
-Each feature declares its structural requirements
-(`pokeforge/compat/profiles.py`): required files, enum anchors, array
-initializer terminators, JSON structures, and symbol tables that may live in
-one of several candidate files (detected, not assumed). `detect_report()`
-runs every requirement against your checkout and produces an explainable
-report:
+## Profile: pokeemerald-expansion master (Dec 2026 family, 1.7+)
 
-```
-profile: pokeemerald-expansion master (Dec 2026 family, 1.7+)
-  ability                  supported
-  config                   supported
-  encounters              supported
-  forms                    supported
-  mechanics                NOT supported — missing: battle_scripts_effects_table
-  ...
-```
+- profile id: `expansion-master-2026-12`
+- notes: The layout the current apply engine targets. Supported end-to-end by the pinned fixture matrix in tests.
 
-`ensure_supported()` raises `IncompatibleExpansion` with the full list of
-what was looked for and where — before a single byte is staged.
+| feature | declared state | requirements verified before apply |
+|---|---|---|
+| `species` | `supported` | `species.h`, `species.h:custom-range`, `species_info.h`, `species_info.h:include`, `pokemon.c:learnsets`, `moves.h` |
+| `starter_distribution` | `supported` | `wild_encounters.json`, `starter_choose.c` |
+| `move` | `supported` | `moves.h`, `moves.h:count`, `moves_info.h`, `moves_info.h:close` |
+| `type` | `supported` | `pokemon.h`, `pokemon.h:count`, `types_info.h`, `types_info.h:table` |
+| `ability` | `supported` | `abilities.h`, `abilities.h:count`, `abilities_info.h`, `abilities_info.h:close` |
+| `item` | `supported` | `items.h`, `items.h:count`, `items_table.h`, `items_table.h:close` |
+| `status` | `supported` | `battle.h` |
+| `encounters` | `supported` | `wild_encounters.json`, `wild_encounters.json:for_maps` |
+| `trainers` | `supported` | `trainers.party`, `opponents.h`, `opponents.h:counts` |
+| `forms` | `supported` | `form_species_tables.h`, `form_change_tables.h`, `form_change_types.h` |
+| `config` | `supported` | `config_dir` |
+| `graphics` | `supported` | `pokemon_gfx.h`, `graphics.c:iconpalettes` |
+| `mechanics` | `supported` | `battle_scripts_effects_table`, `battle_move_effects.h`, `moves.h` |
+| `maps` | `read_only` | `maps_dir` |
 
-## Strict anchors (PF-009)
+## Profile: pokeemerald-expansion 1.6.x (legacy)
 
-Insertion helpers never fall back to appending when an anchor is missing:
-`AnchorNotFound` propagates, the transaction aborts, and the compatibility
-report tells you which requirement is stale. Only fully PokeForge-owned
-trailing blocks (custom status defines, config override blocks) are
-deliberate appends.
+- profile id: `expansion-legacy-1.6`
+- notes: Older layouts are DETECTED but not patched: the apply engine refuses with an incompatibility report instead of guessing. Migrate the checkout forward (or add a profile) to edit it with PokeForge.
 
-## The pinned test matrix (PF-013)
+| feature | declared state | requirements verified before apply |
+|---|---|---|
+| `species` | `read_only` | `species.h`, `species.h:custom-range`, `species_info.h`, `species_info.h:include`, `pokemon.c:learnsets`, `moves.h` |
+| `starter_distribution` | `read_only` | `wild_encounters.json`, `starter_choose.c` |
+| `move` | `read_only` | `moves.h`, `moves.h:count`, `moves_info.h`, `moves_info.h:close` |
+| `type` | `read_only` | `pokemon.h`, `pokemon.h:count`, `types_info.h`, `types_info.h:table` |
+| `ability` | `read_only` | `abilities.h`, `abilities.h:count`, `abilities_info.h`, `abilities_info.h:close` |
+| `item` | `read_only` | `items.h`, `items.h:count`, `items_table.h`, `items_table.h:close` |
+| `status` | `read_only` | `battle.h` |
+| `encounters` | `read_only` | `wild_encounters.json`, `wild_encounters.json:for_maps` |
+| `trainers` | `read_only` | `trainers.party`, `opponents.h`, `opponents.h:counts` |
+| `forms` | `read_only` | `form_species_tables.h`, `form_change_tables.h`, `form_change_types.h` |
+| `config` | `read_only` | `config_dir` |
+| `graphics` | `read_only` | `pokemon_gfx.h`, `graphics.c:iconpalettes` |
+| `mechanics` | `read_only` | `battle_scripts_effects_table`, `battle_move_effects.h`, `moves.h` |
+| `maps` | `read_only` | `maps_dir` |
 
-`tests/fixture_builder.py` builds miniature checkouts in two flavours:
+## Tested fixtures
 
-- **master** — the complete supported layout; every feature must apply,
-  build-check and restore cleanly;
-- **legacy** — the same tree minus the custom-species anchors; every apply
-  must be **rejected without modifying the checkout**.
+Integration tests run the full workflow against a pinned programmatic miniature of each supported layout (`tests/fixture_builder.py`), so every requirement above is exercised end-to-end on every `scripts/check.py` run.
 
-Adding support for a new expansion revision means adding a profile with its
-markers and (when needed) extending requirement lists — never weakening
-detection.
-
-## If your checkout is rejected
-
-1. Read the report: it names every missing file/anchor with the pattern it
-   looked for.
-2. Common causes: an upstream rename (pin to a supported tag), a stripped
-   checkout, or a different fork.
-3. You can inspect what PokeForge would check:
-   ```python
-   from pokeforge.compat import detect_report
-   r = detect_report("/path/to/checkout")
-   print("\n".join(r.summary_lines()))
-   ```
+Generated by PokeForge 1.4.0.

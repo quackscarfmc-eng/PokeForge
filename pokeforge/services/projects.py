@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from typing import Callable, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 EXPANSION_REPO_URL = "https://github.com/rh-hideout/pokeemerald-expansion"
 EXPANSION_DEFAULT_REF = "master"
@@ -128,7 +128,13 @@ def clone_expansion(
 
 
 def create_project_for_checkout(db, name: str, checkout_path: str, description: Optional[str] = None):
-    """Register a PokeForge project whose base is an existing expansion checkout."""
+    """Register a PokeForge project whose base is an existing expansion checkout.
+
+    PF-101: the exact engine revision is PINNED at creation time (commit SHA,
+    submodule SHAs, compatibility profile, generator version + a content
+    fingerprint of every structural anchor). A branch name is never a
+    reproducible dependency; later upstream movement is detected as drift.
+    """
     checkout_path = os.path.abspath(os.path.expanduser(checkout_path))
     if not is_expansion_checkout(checkout_path):
         raise ValueError(
@@ -145,7 +151,37 @@ def create_project_for_checkout(db, name: str, checkout_path: str, description: 
     ids = detect_next_ids(checkout_path)
     if ids:
         db.update_project(project["id"], ids)
+    # PF-101: pin the engine revision (immutable SHA where git is available)
+    from . import engine_lock
+    engine_lock.record_lock(db, project["id"], checkout_path)
     return db.get_project(project["id"])
+
+
+def bind_checkout(db, project_id: str, checkout_path: str) -> Dict[str, Any]:
+    """Attach an existing expansion checkout to an EXISTING project.
+
+    This is the one sanctioned bind path (Settings, the demo script, the
+    project wizard): it validates the checkout, aligns the next-id counters
+    and — PF-101 — records the immutable engine pin, so a project bound
+    through any UI flow is as reproducible as one created against a pinned
+    baseline. Raw `update_project(base_path=...)` (legacy/pre-1.4 flows)
+    deliberately does NOT pin; those projects surface as "unpinned" until
+    the user binds through this path or migrates explicitly.
+    """
+    checkout_path = os.path.abspath(os.path.expanduser(checkout_path))
+    if not is_expansion_checkout(checkout_path):
+        raise ValueError(
+            "Not a pokeemerald-expansion checkout (missing Makefile / src tree):\n%s" % checkout_path
+        )
+    version = detect_expansion_version(checkout_path)
+    updates: Dict[str, Any] = {"base_path": checkout_path}
+    if version:
+        updates["expansion_version"] = version
+    updates.update(detect_next_ids(checkout_path) or {})
+    db.update_project(project_id, updates)
+    from . import engine_lock
+    engine_lock.record_lock(db, project_id, checkout_path)
+    return db.get_project(project_id)
 
 
 # ---------------------------------------------------------------------------

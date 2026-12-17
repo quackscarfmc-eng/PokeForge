@@ -795,10 +795,16 @@ class TestProjects(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_detect_next_ids_real_checkout(self):
-        """When the real cloned expansion is present, parse its headers."""
-        real = "/home/z/my-project/workspace/AxoloteDemoHack/base"
+        """When the real cloned expansion is present, parse its headers.
+
+        The checkout is provided via POKEFORGE_TEST_CHECKOUT (the historical
+        default is kept only as a fallback; machine-specific hard-coded
+        paths are exactly what PF-107 removes from the codebase)."""
+        real = os.environ.get("POKEFORGE_TEST_CHECKOUT") or \
+            "/home/z/my-project/workspace/AxoloteDemoHack/base"
         if not os.path.isdir(real):
-            self.skipTest("real expansion checkout not available")
+            self.skipTest("real expansion checkout not available "
+                          "(set POKEFORGE_TEST_CHECKOUT to a clone)")
         ids = projects.detect_next_ids(real)
         self.assertGreater(ids["next_species_id"], 1500)
         self.assertGreater(ids["next_move_id"], 900)

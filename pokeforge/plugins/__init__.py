@@ -11,9 +11,11 @@
 #
 #   def register(reg):
 #       @reg.hook("validate_entity")
-#       def my_check(kind, data, issues):
-#           if kind == "moves" and data.get("power", 0) > 200:
-#               issues.append("warning: power above 200 is unusual")
+#       def my_check(kind, data):
+#           # kind is the SINGULAR entity kind ("move", "species", ...)
+#           if kind == "move" and data.get("power", 0) > 200:
+#               return ["warning: power above 200 is unusual"]
+#           return []
 #       reg.register_op("my_custom_op", {...})       # extra Mechanics op
 #       reg.register_effect_source(...)              # extra catalog header
 #
@@ -55,6 +57,11 @@ class PluginRegistry:
         self.hooks: Dict[str, List[Callable]] = {h: [] for h in HOOKS}
         self.ops: Dict[str, Dict[str, Any]] = {}
         self.errors: List[str] = []
+        # PF-106: structured per-plugin failure records (consumed by the
+        # apply engine + the plan UI: a failed validation hook marks the
+        # plan's validation as DEGRADED)
+        self.failures: List[Dict[str, Any]] = []
+        self.quarantined_hooks: List[Dict[str, Any]] = []
 
     # -- plugin-facing API -------------------------------------------------
 
@@ -77,16 +84,31 @@ class PluginRegistry:
     # -- app-facing dispatch --------------------------------------------------
 
     def run(self, hook: str, *args, **kwargs) -> List[Any]:
-        """Run every registered hook; a raising hook is recorded and
-        skipped — plugins must never break the host."""
+        """Run every registered hook; a raising hook is recorded,
+        QUARANTINED (removed from dispatch for the rest of the session) and
+        reported through `failures` — plugins must never break the host,
+        but a failed validation rule is DEGRADED, never invisible (PF-106).
+        """
         results: List[Any] = []
-        for fn in self.hooks.get(hook, []):
+        for fn in list(self.hooks.get(hook, [])):
             try:
                 results.append(fn(*args, **kwargs))
-            except Exception:
-                self.errors.append("%s in %s:\n%s"
-                                   % (hook, self.manifest.get("name", "?"),
-                                      traceback.format_exc(limit=3)))
+            except Exception as e:
+                tb_text = traceback.format_exc(limit=3)
+                self.errors.append("%s in %s:\n%s" % (hook, self.manifest.get("name", "?"), tb_text))
+                # quarantine: disable THIS hook for the rest of the session
+                try:
+                    self.hooks[hook].remove(fn)
+                except ValueError:
+                    pass
+                self.failures.append({
+                    "plugin": self.manifest.get("name", "?"),
+                    "version": str(self.manifest.get("version", "")),
+                    "validation_critical": bool(self.manifest.get("validation_critical")),
+                    "hook": hook,
+                    "error": "%s: %s" % (type(e).__name__, e),
+                    "traceback": tb_text,
+                })
         return results
 
 
@@ -97,6 +119,22 @@ class PluginManager:
     def __init__(self, extra_dirs: Optional[List[str]] = None):
         self.registries: List[PluginRegistry] = []
         self.quarantined: List[Dict[str, str]] = []
+        # PF-106: every failure (load-time + hook-run-time), structured
+        self.load_failures: List[Dict[str, Any]] = []
+
+    def plugin_failures(self) -> List[Dict[str, Any]]:
+        """All plugin failures from THIS session (load + hook), for plan
+        degradation reporting (PF-106)."""
+        out: List[Dict[str, Any]] = list(self.load_failures)
+        for reg in self.registries:
+            out.extend(reg.failures)
+        return out
+
+    def reset(self) -> None:
+        """Forget everything (used by tests + the Settings reload button)."""
+        self.registries = []
+        self.quarantined = []
+        self.load_failures = []
 
     # -- discovery ----------------------------------------------------------
 
@@ -113,7 +151,12 @@ class PluginManager:
         """Load every .py plugin; safe against syntax errors and crashes."""
         self.registries = []
         self.quarantined = []
+        self.load_failures = []
         for directory in self.plugin_dirs():
+            # a stale POKEFORGE_PLUGIN_PATH (or a removed user dir) must
+            # never take the app down: plugins are optional
+            if not os.path.isdir(directory):
+                continue
             for name in sorted(os.listdir(directory)):
                 if not name.endswith(".py") or name.startswith("_"):
                     continue
@@ -137,10 +180,18 @@ class PluginManager:
                 register(registry)
             self.registries.append(registry)
             return registry
-        except Exception:
+        except Exception as e:
             self.quarantined.append({
                 "plugin": path,
                 "error": traceback.format_exc(limit=4),
+            })
+            self.load_failures.append({
+                "plugin": os.path.basename(path),
+                "version": "",
+                "validation_critical": False,
+                "hook": "load",
+                "error": "%s: %s" % (type(e).__name__, e),
+                "traceback": traceback.format_exc(limit=4),
             })
             return None
 
@@ -173,17 +224,35 @@ class PluginManager:
                 for r in self.registries
             ],
             "quarantined": self.quarantined,
+            "failures": self.plugin_failures(),
             "dirs": self.plugin_dirs(),
         }
 
 
 _manager: Optional[PluginManager] = None
+_manager_env: Optional[str] = None
 
 
 def manager() -> PluginManager:
-    """Process-wide plugin manager (loaded lazily once)."""
-    global _manager
-    if _manager is None:
+    """Process-wide plugin manager.
+
+    Created lazily once, but RELOADED whenever POKEFORGE_PLUGIN_PATH
+    changes: tests swap plugin sets in one process, and the Settings "reload
+    plugins" action can too. Without this, a manager bootstrapped before the
+    variable was set would silently keep running with zero plugins — a
+    validate_entity rule the user believes is active would be skipped
+    invisibly (exactly what PF-106 forbids)."""
+    global _manager, _manager_env
+    env = os.environ.get("POKEFORGE_PLUGIN_PATH") or ""
+    if _manager is None or _manager_env != env:
         _manager = PluginManager()
         _manager.load_all()
+        _manager_env = env
     return _manager
+
+
+def reset_manager() -> None:
+    """Forget the cached manager + its env snapshot (Settings reload)."""
+    global _manager, _manager_env
+    _manager = None
+    _manager_env = None

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pokeforge-desktop"
-version = "1.3.0"
+version = "1.4.0"
 description = "Native desktop port of PokeForge — a custom Pokémon editor for pokeemerald-expansion"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -25,7 +25,6 @@ dev = []
 
 [project.scripts]
 pokeforge = "pokeforge.__main__:main"
-
 [tool.setuptools.packages.find]
 include = ["pokeforge*"]
 

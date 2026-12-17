@@ -1,0 +1,99 @@
+{
+ "schema": 1,
+ "manifest_version": 1,
+ "notes": "PokeForge toolchain manifest (PF-103). One machine-readable source of truth for the managed, per-user build environment. sha256 entries are the PUBLISHED archive digests: a component without a digest is never silently auto-installed - the setup manager routes the user to the guided official installer instead, and the trust boundary stays explicit. Fill in the official checksum from the digest_source page to enable verified one-click provisioning for a platform.",
+ "components": {
+  "devkitarm": {
+   "label": "devkitARM (the GBA compiler toolchain)",
+   "source": "devkitPro - official pacman packages, https://devkitpro.org/wiki/Getting_Started",
+   "redistributable": false,
+   "licence_note": "devkitPro toolchain licensing does not permit unmodified bundling; PokeForge provisions from the official source with integrity verification instead.",
+   "pinned_version": "official",
+   "versions": {
+    "official": {
+     "linux-x86_64": {
+      "url": "https://github.com/devkitPro/pacman/releases",
+      "digest_source": "https://github.com/devkitPro/pacman/releases (checksums published per artifact)",
+      "sha256": null,
+      "size": 0,
+      "format": "pkg"
+     },
+     "linux-aarch64": {
+      "url": "https://github.com/devkitPro/pacman/releases",
+      "digest_source": "https://github.com/devkitPro/pacman/releases",
+      "sha256": null,
+      "size": 0,
+      "format": "pkg"
+     },
+     "macos-x86_64": {
+      "url": "https://github.com/devkitPro/pacman/releases",
+      "digest_source": "https://github.com/devkitPro/pacman/releases",
+      "sha256": null,
+      "size": 0,
+      "format": "pkg"
+     },
+     "macos-aarch64": {
+      "url": "https://github.com/devkitPro/pacman/releases",
+      "digest_source": "https://github.com/devkitPro/pacman/releases",
+      "sha256": null,
+      "size": 0,
+      "format": "pkg"
+     },
+     "windows-x86_64": {
+      "url": "https://github.com/devkitPro/pacman/releases",
+      "digest_source": "https://github.com/devkitPro/pacman/releases",
+      "sha256": null,
+      "size": 0,
+      "format": "pkg"
+     }
+    }
+   }
+  },
+  "make": {
+   "label": "GNU make (the ROM build driver)",
+   "source": "host system / GNU project, https://www.gnu.org/software/make/",
+   "redistributable": true,
+   "system_component": true,
+   "pinned_version": "any",
+   "versions": {
+    "any": {
+     "linux-x86_64": {"url": "https://www.gnu.org/software/make/", "sha256": null, "size": 0, "format": "system"},
+     "macos-x86_64": {"url": "https://www.gnu.org/software/make/", "sha256": null, "size": 0, "format": "system"},
+     "macos-aarch64": {"url": "https://www.gnu.org/software/make/", "sha256": null, "size": 0, "format": "system"},
+     "windows-x86_64": {"url": "https://www.gnu.org/software/make/", "sha256": null, "size": 0, "format": "system"}
+    }
+   }
+  },
+  "git": {
+   "label": "Git (engine checkout + provenance)",
+   "source": "host system / Git project, https://git-scm.com/",
+   "redistributable": true,
+   "system_component": true,
+   "pinned_version": "any",
+   "versions": {
+    "any": {
+     "linux-x86_64": {"url": "https://git-scm.com/", "sha256": null, "size": 0, "format": "system"},
+     "macos-x86_64": {"url": "https://git-scm.com/", "sha256": null, "size": 0, "format": "system"},
+     "macos-aarch64": {"url": "https://git-scm.com/", "sha256": null, "size": 0, "format": "system"},
+     "windows-x86_64": {"url": "https://git-scm.com/", "sha256": null, "size": 0, "format": "system"}
+    }
+   }
+  },
+  "emulator": {
+   "label": "GBA emulator (optional: play the built ROM)",
+   "source": "user-provided; PokeForge autodetects mGBA, VBA-M and common installs",
+   "redistributable": false,
+   "licence_note": "Emulator licences vary; installation stays optional and user-managed.",
+   "optional": true,
+   "pinned_version": "any",
+   "versions": {
+    "any": {
+     "linux-x86_64": {"url": "https://mgba.io/downloads.html", "sha256": null, "size": 0, "format": "external"},
+     "macos-x86_64": {"url": "https://mgba.io/downloads.html", "sha256": null, "size": 0, "format": "external"},
+     "macos-aarch64": {"url": "https://mgba.io/downloads.html", "sha256": null, "size": 0, "format": "external"},
+     "windows-x86_64": {"url": "https://mgba.io/downloads.html", "sha256": null, "size": 0, "format": "external"}
+    }
+   }
+  }
+ }
+}

@@ -40,6 +40,9 @@ VIEW_COMPARE = "compare"
 VIEW_GUIDE = "guide"
 VIEW_EXPORT = "export"
 VIEW_SETTINGS = "settings"
+VIEW_RECOVERY = "recovery"
+VIEW_SETUP = "setup"
+VIEW_COMPAT = "compat"
 
 
 class PokeForgeApp(tk.Tk):
@@ -75,7 +78,24 @@ class PokeForgeApp(tk.Tk):
         # never blocks startup; "Don't ask again" persists)
         self.after(900, self._prompt_toolchain_setup)
 
+        # Phase 0: a project restored from the last session re-acquires the
+        # single-writer lock and runs the crash-recovery scan
+        if self.current_project_id:
+            self.after(400, self._acquire_session_lock)
+            self.after(650, self._startup_recovery)
+
+        # release the project lock on window close
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
         self.show_view(self.current_view_id)
+
+    def _on_close(self):
+        """Window close: release the single-writer session lock, then quit."""
+        try:
+            self._release_session_lock()
+        except Exception:
+            pass
+        self.destroy()
 
     # ------------------------------------------------------------------
     # Error-log system: Tk callback exceptions -> rotating app log
@@ -121,6 +141,9 @@ class PokeForgeApp(tk.Tk):
         from .views.guide_view import GuideView
         from .views.export_view import ExportView
         from .views.settings_view import SettingsView
+        from .views.recovery_center import RecoveryCenterView
+        from .views.setup_center import SetupCenterView
+        from .views.compat_view import CompatView
         from .project_picker import ProjectPickerView
 
         self.view_classes = {
@@ -146,12 +169,18 @@ class PokeForgeApp(tk.Tk):
             VIEW_GUIDE: GuideView,
             VIEW_EXPORT: ExportView,
             VIEW_SETTINGS: SettingsView,
+            VIEW_RECOVERY: RecoveryCenterView,
+            VIEW_SETUP: SetupCenterView,
+            VIEW_COMPAT: CompatView,
             "project_picker": ProjectPickerView,
         }
 
         # (id, label, group) — same structure as sidebar.tsx NAV
         self.nav_items: List[Dict[str, str]] = [
             {"id": VIEW_DASHBOARD, "label": "Dashboard", "group": "Overview"},
+            {"id": VIEW_RECOVERY, "label": "Recovery Centre", "group": "Overview"},
+            {"id": VIEW_SETUP, "label": "Setup", "group": "Overview"},
+            {"id": VIEW_COMPAT, "label": "Compatibility", "group": "Overview"},
             {"id": VIEW_SPECIES, "label": "Pokémon", "group": "Content"},
             {"id": VIEW_MOVES, "label": "Moves", "group": "Content"},
             {"id": VIEW_TYPES, "label": "Types", "group": "Content"},
@@ -378,10 +407,68 @@ class PokeForgeApp(tk.Tk):
         return self.db.get_project(self.current_project_id)
 
     def set_project(self, project_id: Optional[str]):
+        # Phase 0: release the previous project's single-writer session lock
+        self._release_session_lock()
         self.current_project_id = project_id
         if project_id:
             self.db.set_setting("current_project_id", project_id)
+            # Phase 0: hold the single-writer lock for the session + run the
+            # startup crash-recovery scan for this checkout
+            self._acquire_session_lock()
+            self.after(200, self._startup_recovery)
         self.show_view(VIEW_DASHBOARD if project_id else "project_picker")
+
+    def _acquire_session_lock(self):
+        project = self.project
+        base_path = (project or {}).get("base_path")
+        if not base_path:
+            return
+        from ..services import project_lock
+        try:
+            project_lock.session_hold(base_path, purpose="gui-session")
+        except project_lock.ProjectLockError as e:
+            messagebox.showwarning(
+                "Project is open elsewhere",
+                "%s\n\nThis window continues WITHOUT write access: applies, "
+                "restores and builds that patch files will be refused until "
+                "the other instance closes." % e)
+
+    def _release_session_lock(self):
+        project = self.project
+        base_path = (project or {}).get("base_path")
+        if base_path:
+            from ..services import project_lock
+            try:
+                project_lock.release_session(base_path)
+            except Exception:
+                pass
+
+    def _startup_recovery(self):
+        """Phase 0: resolve crashed transactions when a project opens, and
+        show the recovery report when there is anything to see."""
+        project = self.project
+        if not project or not project.get("base_path"):
+            return
+        from ..services import tx_recovery
+        try:
+            report = tx_recovery.recover_project(self.app_db(), project)
+        except Exception:
+            return
+        lines = report.summary_lines()
+        if lines:
+            try:
+                self.toast("Recovery: %d finding(s) — see the Recovery Centre"
+                           % len(lines), "warning")
+            except Exception:
+                pass
+            messagebox.showinfo(
+                "Recovery report",
+                "PokeForge finished interrupted operations from the last "
+                "session:\n\n%s\n\nEvery recovery stays listed in the "
+                "Recovery Centre until you acknowledge it." % "\n".join(lines))
+
+    def app_db(self):
+        return self.db
 
     def _on_project_selected(self, _event=None):
         projects = self.db.list_projects()

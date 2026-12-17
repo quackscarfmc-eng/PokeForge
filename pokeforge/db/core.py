@@ -27,6 +27,12 @@ class DatabaseCore:
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         # bootstrap the schema once, on the creating thread's connection
         conn = self._new_conn()
+        # Phase 3 integrity gate: an existing database missing a core table
+        # (DROP TABLE / corruption / failed manual repair) must fail LOUDLY.
+        # Running this BEFORE the CREATE TABLE IF NOT EXISTS bootstrap is what
+        # makes the failure visible — the bootstrap would otherwise silently
+        # resurrect the table empty and hide the data loss.
+        self._integrity_gate(conn)
         conn.executescript(SCHEMA_SQL)
         self._migrate()
         conn.execute(
@@ -124,6 +130,33 @@ class DatabaseCore:
         if not self._deferred:
             self.conn.commit()
 
+    # tables every schema-v4+ database must have (both were introduced
+    # together in schema v4; genuine pre-v4 legacy databases have neither)
+    _V4_CORE_TABLES = ("transactions", "build_artifacts")
+
+    def _integrity_gate(self, conn: sqlite3.Connection) -> None:
+        """Fail before any migration runs when an existing PokeForge database
+        is missing a table its schema version mandates.
+
+        A dropped core table (corruption, tampering, a failed manual repair)
+        must never be papered over: the schema bootstrap below uses
+        CREATE TABLE IF NOT EXISTS, which would recreate it EMPTY and the
+        data loss would be invisible. Raising here leaves the file untouched
+        ("fail safely, explain the next action" — §8 Phase 3/§12)."""
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "projects" not in tables:
+            return  # fresh (or foreign) file: the bootstrap below creates it
+        present = [t for t in self._V4_CORE_TABLES if t in tables]
+        if present and len(present) != len(self._V4_CORE_TABLES):
+            missing = [t for t in self._V4_CORE_TABLES if t not in tables]
+            raise sqlite3.OperationalError(
+                "PokeForge database integrity check failed: table(s) %s are "
+                "missing from an existing schema-v4+ database (dropped or "
+                "corrupted?). The database was NOT modified. Restore it from "
+                "a backup or a .pforge project archive instead of letting "
+                "PokeForge recreate the table(s) empty." % ", ".join(missing))
+
     def _migrate(self) -> None:
         """Idempotent migrations for databases created by older versions."""
         cols = {r["name"] for r in self._query("PRAGMA table_info(projects)")}
@@ -197,6 +230,36 @@ class DatabaseCore:
                 self.conn.execute("ALTER TABLE forms ADD COLUMN %s %s" % (col, decl))
                 self._commit()
         self.conn.executescript(SCHEMA_SQL)
+        # schema v5 (Phase 0 crash recovery + PF-101 + PF-105): additive
+        # columns; fresh databases already declare these inside SCHEMA_SQL
+        tx_cols = {r["name"] for r in self._query("PRAGMA table_info(transactions)")}
+        for col, decl in (("resolved", "INTEGER NOT NULL DEFAULT 1"),
+                          ("recovered_state", "TEXT"),
+                          ("recovery_notes", "TEXT"),
+                          ("resolved_at", "TEXT")):
+            if col not in tx_cols:
+                self.conn.execute(
+                    "ALTER TABLE transactions ADD COLUMN %s %s" % (col, decl))
+                self._commit()
+        plan_cols = {r["name"] for r in self._query("PRAGMA table_info(change_plans)")}
+        if "before_hashes_json" not in plan_cols:
+            self.conn.execute(
+                "ALTER TABLE change_plans ADD COLUMN before_hashes_json"
+                " TEXT NOT NULL DEFAULT '{}'")
+            self._commit()
+        proj_cols = {r["name"] for r in self._query("PRAGMA table_info(projects)")}
+        if "engine_lock_json" not in proj_cols:
+            self.conn.execute("ALTER TABLE projects ADD COLUMN engine_lock_json TEXT")
+            self._commit()
+        self.conn.executescript(SCHEMA_SQL)
+        self._commit()
+        # keep the stored schema version in step with the code (the INSERT
+        # OR IGNORE bootstrap never updates an existing row)
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES('schema_version', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(SCHEMA_VERSION),),
+        )
         self._commit()
 
     def _query(self, sql: str, params: Any = ()) -> List[Dict[str, Any]]:

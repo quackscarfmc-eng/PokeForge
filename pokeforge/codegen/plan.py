@@ -29,6 +29,12 @@ class ChangePlan:
     errors: List[str] = field(default_factory=list)
     generated_code: str = ""
     is_blocked: bool = False
+    # PF-105 source conflict guard: {rel: sha256} of every target file at
+    # plan-creation time; apply re-verifies and refuses on external drift
+    before_hashes: Dict[str, str] = field(default_factory=dict)
+    # PF-106 plugin validation failures surfaced into the plan (a failed
+    # validation hook is DEGRADED, never invisible)
+    validation_degraded: bool = False
 
 
 def plan_to_markdown(p: ChangePlan) -> str:

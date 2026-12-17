@@ -667,6 +667,22 @@ class SmartBuilder:
 
         self.emit("start", project=project.get("name", ""))
 
+        # Phase 0 crash recovery: resolve any interrupted transaction BEFORE
+        # anything else looks at the checkout. A build must never compile a
+        # half-patched mixed state, and the "up to date" shortcut below must
+        # not fire while a crashed apply is still unresolved. All restore
+        # writes are atomic per file; quarantined transactions are REPORTED,
+        # never auto-discarded.
+        try:
+            from . import tx_recovery
+            recovery = tx_recovery.recover_project(self.db, project)
+            if recovery.has_findings:
+                for line in recovery.summary_lines():
+                    ctx.emit("note", text="crash recovery: %s" % line)
+                self.emit("recovery", report=recovery.to_dict())
+        except Exception as e:  # recovery must not crash the build entry point
+            ctx.emit("note", text="crash recovery scan failed: %s" % e)
+
         # F0.3 incremental control: nothing changed since the last successful
         # build AND the ROM is still there -> report up-to-date in seconds
         if not self.force_clean and \

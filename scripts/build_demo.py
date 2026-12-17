@@ -5,53 +5,100 @@ Seeds the demo project, binds it to the real pokeemerald-expansion checkout,
 applies every piece of custom content through the app's own apply engine,
 and (optionally) runs `make` to produce a playable ROM.
 
+PF-107 safety policy:
+  * the default workspace is a FRESH temp directory (never a hard-coded
+    machine-specific path);
+  * an existing database is NEVER deleted — the script refuses to continue
+    unless --reset is passed explicitly (and --reset only ever touches the
+    demo database inside the demo workspace);
+  * every path is printed BEFORE anything is modified.
+
 Usage:
   python3 scripts/build_demo.py [--no-make] [--db PATH] [--base PATH]
+                                 [--workspace PATH] [--reset]
 """
 
 import argparse
 import os
-import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-WORKSPACE = "/home/z/my-project/workspace/AxoloteDemoHack"
+
+def default_workspace() -> str:
+    """A fresh, disposable demo workspace (PF-107: no machine-specific
+    hard-coded paths, no accidental reuse of a real project directory)."""
+    return os.path.join(tempfile.gettempdir(), "pokeforge-demo")
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--db", default=os.path.join(WORKSPACE, "demo.db"))
-    ap.add_argument("--base", default=os.path.join(WORKSPACE, "base"))
-    ap.add_argument("--no-make", action="store_true")
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--db", default=None,
+                    help="demo database path (default: <workspace>/demo.db)")
+    ap.add_argument("--base", default=None,
+                    help="path to the pokeemerald-expansion checkout to bind"
+                         " (default: <workspace>/base)")
+    ap.add_argument("--workspace", default=default_workspace(),
+                    help="demo workspace root (default: %s)"
+                         % default_workspace())
+    ap.add_argument("--no-make", action="store_true",
+                    help="apply every patch but skip the ROM build")
+    ap.add_argument("--reset", action="store_true",
+                    help="REQUIRED to overwrite an existing demo database;"
+                         " a pre-existing database is preserved otherwise")
     args = ap.parse_args()
 
-    os.environ["POKEFORGE_DB"] = args.db
-    if os.path.exists(args.db):
-        os.remove(args.db)
+    workspace = os.path.abspath(args.workspace)
+    db_path = os.path.abspath(args.db or os.path.join(workspace, "demo.db"))
+    base = os.path.abspath(args.base or os.path.join(workspace, "base"))
+
+    # PF-107: refuse to touch an existing database without --reset
+    if os.path.exists(db_path) and not args.reset:
+        print("REFUSING to continue: the database already exists:\n  %s"
+              % db_path)
+        print("\nThis demo never deletes existing data. Either:")
+        print("  * pass --reset to overwrite the DEMO database, or")
+        print("  * use --db to pick a different path.")
+        return 3
+    if os.path.exists(db_path) and args.reset:
+        print("paths that will be modified:")
+        print("  (removing)  %s" % db_path)
+        os.remove(db_path)
+
+    print("== demo configuration ==")
+    print("   workspace: %s" % workspace)
+    print("   database:  %s" % db_path)
+    print("   checkout:  %s" % base)
+    print("   make:      %s" % ("no (--no-make)" if args.no_make else "yes"))
+    if not os.path.exists(base):
+        print("\nFATAL: no expansion checkout at %s" % base)
+        print("Bind a real checkout with --base PATH (clone rh-hideout/"
+              "pokeemerald-expansion first), e.g.:")
+        print("  git clone --depth 1 https://github.com/rh-hideout/"
+              "pokeemerald-expansion %s" % base)
+        return 2
+
+    os.environ["POKEFORGE_DB"] = db_path
 
     from pokeforge.db import Database
     from pokeforge.seed import seed_demo_project
     from pokeforge.services import apply_engine, projects
 
-    db = Database(args.db)
+    db = Database(db_path)
     print("== seeding demo project ==")
     project = seed_demo_project(db, "Axolote Demo Hack", bind=False)
     pid = project["id"]
 
     print("== binding real pokeemerald-expansion checkout ==")
-    if not projects.is_expansion_checkout(args.base):
-        print("FATAL: %s is not an expansion checkout" % args.base)
-        return 2
-    version = projects.detect_expansion_version(args.base)
-    ids = projects.detect_next_ids(args.base)
-    project = db.update_project(pid, dict({"base_path": os.path.abspath(args.base),
-                                           "expansion_version": version}, **ids))
+    # the sanctioned bind path: validates, aligns next-ids and PINS the
+    # engine revision (PF-101) so the demo project is fully reproducible
+    project = projects.bind_checkout(db, pid, base)
     print("   base:    %s" % project["base_path"])
     print("   version: %s" % project["expansion_version"])
-    print("   next ids: %s" % ids)
+    print("   next ids: %s" % projects.detect_next_ids(base))
 
     def apply_entity(entity, row_id, label):
         plan, plan_id = apply_engine.build_plan(db, pid, "edit", entity, entity_id=row_id)

@@ -13,10 +13,15 @@ from .detect import (CompatibilityReport, IncompatibleExpansion, Requirement,
                      detect_report, ensure_supported, feature_supported,
                      find_symbol_file, profile_for_checkout)
 from .profiles import FEATURES, PROFILES, Requirements
+from . import capability_matrix
+from .capability_matrix import (READ_ONLY, SUPPORTED, UNKNOWN, UNSUPPORTED,
+                                feature_status, matrix_for_checkout)
 
 __all__ = [
     "CompatibilityReport", "IncompatibleExpansion", "Requirement",
     "detect_report", "ensure_supported", "feature_supported",
     "find_symbol_file", "profile_for_checkout",
     "FEATURES", "PROFILES", "Requirements",
+    "capability_matrix", "READ_ONLY", "SUPPORTED", "UNSUPPORTED", "UNKNOWN",
+    "feature_status", "matrix_for_checkout",
 ]

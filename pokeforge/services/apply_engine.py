@@ -82,6 +82,11 @@ class PlanBlocked(Exception):
     pass
 
 
+class PlanConflictError(Exception):
+    """PF-105: the expansion source changed between plan creation and this
+    apply. The plan is invalidated; the user re-plans or inspects the diff."""
+
+
 class PlanApplyError(Exception):
     """The transactional apply failed; the checkout is unchanged."""
 
@@ -362,7 +367,10 @@ def build_plan(
         generated_code=generated_code,
         is_blocked=bool(errors),
     )
-    # PF-036: plugin validation hooks — extra rules without forking
+    # PF-036: plugin validation hooks — extra rules without forking.
+    # PF-106: a failing plugin is quarantined and REPORTED (the plan's
+    # validation is degraded, never silently skipped) — a failed
+    # validation hook must be distinguishable from "no warnings".
     try:
         from .. import plugins
         extras = []
@@ -378,8 +386,52 @@ def build_plan(
                 plan.is_blocked = True
             elif extra:
                 plan.warnings.append(extra)
+        failures = [f for f in plugins.manager().plugin_failures()
+                    if f.get("hook") in ("validate_entity", "load")]
+        if failures:
+            plan.validation_degraded = True
+            policy = "fail-open"
+            try:
+                policy = (db.get_setting("plugin_validation_policy")
+                          or "fail-open")
+            except Exception:
+                pass
+            for failure in failures:
+                version = (" v%s" % failure["version"]) if failure.get("version") else ""
+                message = ("plugin validation degraded: %s%s (%s): %s"
+                           % (failure["plugin"], version, failure["hook"],
+                              failure["error"]))
+                plan.warnings.append(message)
+                if (failure.get("validation_critical")
+                        and policy == "fail-closed"):
+                    plan.errors.append(
+                        message + " — fail-closed policy blocks the apply "
+                        "until the plugin is fixed/disabled")
+                    plan.is_blocked = True
+    except Exception as e:
+        # the plugin subsystem itself must never break plan creation, but
+        # unavailability is now VISIBLE (PF-106), never a silent pass
+        plan.validation_degraded = True
+        plan.warnings.append("plugin validation unavailable: %s" % e)
+
+    # PF-105 source conflict guard: record the SHA-256 of every target file
+    # at plan-creation time; apply re-verifies and refuses on external drift
+    try:
+        project = db.get_project(project_id) or {}
+        base_path = project.get("base_path")
+        if base_path and os.path.isdir(base_path):
+            from . import tx_journal as _txj
+            before_hashes: Dict[str, str] = {}
+            for rel in sorted({s.target_file for s in plan.steps}):
+                full = os.path.join(base_path, rel)
+                if os.path.isfile(full):
+                    digest = _txj.sha256_file(full)
+                    if digest:
+                        before_hashes[rel] = digest
+            plan.before_hashes = before_hashes
     except Exception:
-        pass  # plugins must never break plan creation
+        plan.before_hashes = {}
+
     plan_id = db.save_plan(project_id, plan)
     return plan, plan_id
 
@@ -775,6 +827,9 @@ def _patch_files_for_plan(
     if own_tx:
         _add_structural_validators(tx, db, plan["project_id"], base_path)
         tx.commit()
+        # PF-101: our own (verified) write to the anchors is a KNOWN
+        # transition — teach the pin so drift keeps meaning "external edit"
+        _refresh_pin(db, project, "reapply %s %s" % (mode, entity_type))
     return {"files": p.files, "warnings": p.warnings, "tx": tx}
 
 
@@ -786,6 +841,36 @@ def _add_structural_validators(tx: "transactions.Transaction", db: Database,
                      "generated-code structural validation")
 
 
+def _plan_conflicts(db: Database, plan: Dict[str, Any],
+                   base_path: str) -> List[str]:
+    """PF-105: paths whose live content no longer matches the hash captured
+    when the plan was created (another tool — or another apply — changed the
+    source in between)."""
+    before_hashes = plan.get("before_hashes") or {}
+    if not before_hashes:
+        return []  # legacy plans without a hash capture: nothing to check
+    drifted: List[str] = []
+    from . import tx_journal
+    for rel, expected in before_hashes.items():
+        full = os.path.join(base_path, rel)
+        current = tx_journal.sha256_file(full) if os.path.isfile(full) else None
+        if current != expected:
+            drifted.append(rel)
+    return drifted
+
+
+def _refresh_pin(db: Database, project: Dict[str, Any], reason: str) -> None:
+    """PF-101 known-transition bookkeeping: teach the engine pin the state
+    PokeForge itself just wrote (applies, re-applies, restores), so drift
+    detection keeps meaning "changed OUTSIDE PokeForge". The transaction
+    layer already verified every target hash before commit."""
+    try:
+        from . import engine_lock
+        engine_lock.refresh_anchors(db, project, reason=reason)
+    except Exception:
+        pass  # pin bookkeeping must never break a completed change
+
+
 def apply_plan(
     db: Database,
     plan_id: str,
@@ -793,8 +878,13 @@ def apply_plan(
 ) -> Dict[str, Any]:
     """Apply a change plan.
 
-    Order of operations (PF-003):
+    Order of operations (PF-003 + Phase 0):
+      0. startup-equivalent crash recovery for this project + single-writer
+         project lock (Phase 0: no apply ever coexists with an unresolved
+         transaction or a second PokeForge process);
       1. structural compatibility preflight for the plan's feature;
+      1b. PF-105 source conflict guard: every target must still hash to its
+         plan-creation value;
       2. create the recovery-point backup row (full snapshot manifest)
          BEFORE any checkout file changes;
       3. stage all file modifications in a transaction, validate the staged
@@ -819,38 +909,65 @@ def apply_plan(
     tx_info: Dict[str, Any] = {"state": "skipped"}
 
     if patch_files and base_path and os.path.isdir(base_path):
-        # 1. compatibility preflight — missing anchors are fatal, never skips
-        for feature in _compat_features(plan["entity_type"], project or {}):
-            ensure_supported(base_path, feature)
-
-        # 2. recovery point BEFORE modification (full versioned snapshot)
-        backup = db.create_backup(
-            project_id,
-            "Before applying %s %s %s" % (plan["mode"], plan["entity_type"],
-                                          plan["entity_constant"]),
-            entity_type=plan["entity_type"],
-            entity_constant=plan["entity_constant"],
-            files=[],
-        )
-
-        # 3. transactional patching
-        tx = transactions.Transaction(
-            db, project_id, base_path,
-            "apply %s %s %s" % (plan["mode"], plan["entity_type"],
-                                plan["entity_constant"]),
-            category="apply")
+        # 0. Phase 0: resolve crashed transactions first, then take the
+        #    single-writer lock for the whole apply
+        from . import project_lock, tx_recovery
+        recovery = tx_recovery.recover_project(db, project or {})
+        if recovery.quarantined:
+            raise PlanApplyError(
+                "This project has quarantined transaction(s) awaiting manual "
+                "recovery (%s). Resolve them in the Recovery Centre before "
+                "applying changes." % ", ".join(
+                    q["id"] for q in recovery.quarantined))
+        lock = project_lock.ProjectLock(base_path)
+        lock.acquire(purpose="apply")
         try:
-            result = _patch_files_for_plan(db, plan, base_path, project or {}, tx=tx)
-            _add_structural_validators(tx, db, project_id, base_path)
-            tx.add_db_op(db.mark_plan_applied, plan_id)
-            tx.add_db_op(db.attach_backup_files, backup["id"], result["files"])
-            commit = tx.commit()
-            files_record = result["files"]
-            warnings.extend(result["warnings"])
-            tx_info = {"id": commit["id"], "state": "COMMITTED"}
-        except (transactions.TransactionError, IncompatibleExpansion,
-                MissingTarget) as e:
-            raise PlanApplyError(str(e)) from e
+            # 1. compatibility preflight — missing anchors are fatal, never skips
+            for feature in _compat_features(plan["entity_type"], project or {}):
+                ensure_supported(base_path, feature)
+
+            # 1b. PF-105: the source must not have drifted since planning
+            drifted = _plan_conflicts(db, plan, base_path)
+            if drifted:
+                raise PlanConflictError(
+                    "The expansion source changed after this plan was created "
+                    "(edited outside PokeForge or by another apply):\n  - %s\n"
+                    "The plan is invalidated. Build the plan again, or inspect "
+                    "the diff in Build & Safety first." % "\n  - ".join(drifted))
+
+            # 2. recovery point BEFORE modification (full versioned snapshot)
+            backup = db.create_backup(
+                project_id,
+                "Before applying %s %s %s" % (plan["mode"], plan["entity_type"],
+                                              plan["entity_constant"]),
+                entity_type=plan["entity_type"],
+                entity_constant=plan["entity_constant"],
+                files=[],
+            )
+
+            # 3. transactional patching
+            tx = transactions.Transaction(
+                db, project_id, base_path,
+                "apply %s %s %s" % (plan["mode"], plan["entity_type"],
+                                    plan["entity_constant"]),
+                category="apply")
+            try:
+                result = _patch_files_for_plan(db, plan, base_path, project or {}, tx=tx)
+                _add_structural_validators(tx, db, project_id, base_path)
+                tx.add_db_op(db.mark_plan_applied, plan_id)
+                tx.add_db_op(db.attach_backup_files, backup["id"], result["files"])
+                commit = tx.commit()
+                files_record = result["files"]
+                warnings.extend(result["warnings"])
+                tx_info = {"id": commit["id"], "state": "COMMITTED"}
+                # PF-101: this verified write is a known anchor transition
+                _refresh_pin(db, project or {}, "apply %s %s"
+                             % (plan["mode"], plan["entity_type"]))
+            except (transactions.TransactionError, IncompatibleExpansion,
+                    MissingTarget, transactions.ExternalEditConflict) as e:
+                raise PlanApplyError(str(e)) from e
+        finally:
+            lock.release()
     elif patch_files:
         warnings.append(
             "No expansion checkout configured — change recorded in the database only. "
@@ -888,7 +1005,8 @@ def apply_plan(
 def restore_backup_files(db: Database, backup_id: str) -> Dict[str, Any]:
     """Revert file changes recorded in a backup. Only files whose current
     content still matches the recorded 'after' are reverted (user edits are
-    preserved). Every write is atomic."""
+    preserved). Every write is atomic, guarded by the single-writer lock
+    and preceded by the crash-recovery scan."""
     backup = db.get_backup(backup_id)
     if not backup:
         raise KeyError("Backup not found")
@@ -899,23 +1017,34 @@ def restore_backup_files(db: Database, backup_id: str) -> Dict[str, Any]:
     skipped: List[str] = []
     if not base_path:
         return {"reverted": reverted, "skipped": ["Project has no checkout path configured"]}
-    for f in files:
-        full = os.path.join(base_path, f["path"])
-        before = f.get("before")
-        after = f.get("after")
-        if not os.path.isfile(full):
-            if before is None and after is not None:
-                skipped.append(f["path"])
-            continue
-        current = _read(full)
-        if current == after:
-            if before is None:
-                atomic_io.atomic_delete(full)
+    from . import project_lock, tx_recovery
+    tx_recovery.recover_project(db, project or {})
+    lock = project_lock.ProjectLock(base_path)
+    lock.acquire(purpose="restore")
+    try:
+        for f in files:
+            full = os.path.join(base_path, f["path"])
+            before = f.get("before")
+            after = f.get("after")
+            if not os.path.isfile(full):
+                if before is None and after is not None:
+                    skipped.append(f["path"])
+                continue
+            current = _read(full)
+            if current == after:
+                if before is None:
+                    atomic_io.atomic_delete(full)
+                else:
+                    _write(full, before)
+                reverted.append(f["path"])
             else:
-                _write(full, before)
-            reverted.append(f["path"])
-        else:
-            skipped.append("%s (modified since apply)" % f["path"])
+                skipped.append("%s (modified since apply)" % f["path"])
+    finally:
+        lock.release()
+    if reverted:
+        # PF-101: a restore is a known transition too (files returned to
+        # their recorded pre-apply bytes)
+        _refresh_pin(db, project or {}, "restore backup")
     return {"reverted": reverted, "skipped": skipped}
 
 
@@ -943,27 +1072,35 @@ def reapply_entity(
     base_path = project.get("base_path")
     if not base_path or not os.path.isdir(base_path):
         return {"files": [], "warnings": ["No expansion checkout configured."]}
+    from . import project_lock
     plan = {
         "entity_type": entity_type,
         "mode": mode,
         "entity_constant": constant,
         "project_id": project_id,
     }
+    lock = project_lock.ProjectLock(base_path)
+    lock.acquire(purpose="reapply")
     try:
-        for feature in _compat_features(entity_type, project):
-            ensure_supported(base_path, feature)
-        return _patch_files_for_plan(db, plan, base_path, project)
-    except IncompatibleExpansion as e:
-        return {"files": [], "warnings": [str(e)]}
-    except transactions.TransactionError as e:
-        return {"files": [], "warnings": ["re-apply failed: %s" % e]}
+        try:
+            for feature in _compat_features(entity_type, project):
+                ensure_supported(base_path, feature)
+            return _patch_files_for_plan(db, plan, base_path, project)
+        except IncompatibleExpansion as e:
+            return {"files": [], "warnings": [str(e)]}
+        except transactions.TransactionError as e:
+            return {"files": [], "warnings": ["re-apply failed: %s" % e]}
+    finally:
+        lock.release()
 
 
 def resync_all_files(db: Database, project_id: str) -> Dict[str, Any]:
     """Regenerate every PokeForge patch in the checkout from the database.
 
     Idempotent full resync used by the smart builder when files have drifted
-    (hand edits, half-applied patches, deleted generated files)."""
+    (hand edits, half-applied patches, deleted generated files). Holds the
+    single-writer lock for the whole pass and runs the crash-recovery scan
+    first (Phase 0)."""
     project = db.get_project(project_id) or {}
     base_path = project.get("base_path")
     files: List[Dict[str, Any]] = []
@@ -971,16 +1108,23 @@ def resync_all_files(db: Database, project_id: str) -> Dict[str, Any]:
     if not base_path or not os.path.isdir(base_path):
         return {"files": [], "warnings": ["No expansion checkout configured."]}
 
-    for kind in ("species", "moves", "types", "abilities", "items", "statuses"):
-        for row in db.list_entities(kind, project_id):
-            r = reapply_entity(db, project_id, kind, row["constant_name"], "update")
+    from . import project_lock, tx_recovery
+    tx_recovery.recover_project(db, project)
+    lock = project_lock.ProjectLock(base_path)
+    lock.acquire(purpose="resync")
+    try:
+        for kind in ("species", "moves", "types", "abilities", "items", "statuses"):
+            for row in db.list_entities(kind, project_id):
+                r = reapply_entity(db, project_id, kind, row["constant_name"], "update")
+                files.extend(r["files"])
+                warnings.extend(r.get("warnings") or [])
+        # encounters & trainers rebuild every row in one pass each
+        for kind in ("encounters", "trainers"):
+            r = reapply_entity(db, project_id, kind, "ALL", "update")
             files.extend(r["files"])
             warnings.extend(r.get("warnings") or [])
-    # encounters & trainers rebuild every row in one pass each
-    for kind in ("encounters", "trainers"):
-        r = reapply_entity(db, project_id, kind, "ALL", "update")
-        files.extend(r["files"])
-        warnings.extend(r.get("warnings") or [])
+    finally:
+        lock.release()
     return {"files": files, "warnings": warnings}
 
 
@@ -1073,13 +1217,19 @@ def strip_orphan_marker_blocks(base_path: str,
         if changed:
             touched[rel] = "\n".join(out)
     if touched and db and project_id:
-        tx = transactions.Transaction(db, project_id, base_path,
-                                      "strip orphan marker blocks",
-                                      category="repair")
-        for rel, content in touched.items():
-            tx.stage_write(rel, content, required=True)
-        _add_structural_validators(tx, db, project_id, base_path)
-        tx.commit()
+        from . import project_lock
+        lock = project_lock.ProjectLock(base_path)
+        lock.acquire(purpose="strip-orphans")
+        try:
+            tx = transactions.Transaction(db, project_id, base_path,
+                                          "strip orphan marker blocks",
+                                          category="repair")
+            for rel, content in touched.items():
+                tx.stage_write(rel, content, required=True)
+            _add_structural_validators(tx, db, project_id, base_path)
+            tx.commit()
+        finally:
+            lock.release()
     elif touched:  # no DB context (standalone script use): atomic writes
         for rel, content in touched.items():
             _write(os.path.join(base_path, rel), content)

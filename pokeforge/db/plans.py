@@ -21,15 +21,17 @@ class PlansMixin:
         self.conn.execute(
             "INSERT INTO change_plans(id, project_id, mode, entity_type, entity_constant,"
             " status, steps_json, warnings_json, errors_json, generated_code, summary,"
-            " is_blocked, created_at, updated_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " is_blocked, before_hashes_json, created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 plan_id, project_id, plan.mode, plan.entity_type, plan.entity_constant,
                 "failed" if plan.is_blocked else "validated",
                 json.dumps([s.__dict__ for s in plan.steps]),
                 json.dumps(plan.warnings), json.dumps(plan.errors), plan.generated_code,
                 "%s %s %s" % (plan.mode, plan.entity_type, plan.entity_constant),
-                1 if plan.is_blocked else 0, ts, ts,
+                1 if plan.is_blocked else 0,
+                json.dumps(getattr(plan, "before_hashes", None) or {}),
+                ts, ts,
             ),
         )
         self._commit()
@@ -41,6 +43,7 @@ class PlansMixin:
             row["steps"] = json.loads(row.pop("steps_json") or "[]")
             row["warnings"] = json.loads(row.pop("warnings_json") or "[]")
             row["errors"] = json.loads(row.pop("errors_json") or "[]")
+            row["before_hashes"] = json.loads(row.pop("before_hashes_json") or "{}")
         return row
 
     def list_plans(self, project_id: str, limit: int = 20) -> List[Dict[str, Any]]:

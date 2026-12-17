@@ -362,12 +362,14 @@ class SafetyView(tk.Frame):
                 "(missing Makefile / include / src tree):\n%s" % picked,
                 parent=self)
             return False
-        version = project_mgr.detect_expansion_version(base)
-        updates = {"base_path": os.path.abspath(base)}
-        if version:
-            updates["expansion_version"] = version
-        updates.update(project_mgr.detect_next_ids(base) or {})
-        self.app.db.update_project(self.app.current_project_id, updates)
+        # the sanctioned bind path: validates, aligns next-ids and PINS the
+        # engine revision (PF-101) — same guarantees as project creation
+        try:
+            project_mgr.bind_checkout(self.app.db,
+                                      self.app.current_project_id, base)
+        except ValueError as e:
+            messagebox.showerror("Not a checkout", str(e), parent=self)
+            return False
         self.app.db.set_setting("demo_base_path", os.path.abspath(base))
         # apply all project patches to the freshly bound base so the folder
         # really contains this project's custom content

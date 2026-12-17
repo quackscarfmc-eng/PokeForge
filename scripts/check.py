@@ -63,11 +63,66 @@ def main():
     except ImportError:
         pass
     # 3. version consistency: one authoritative number
-    from pokeforge.db import APP_VERSION
+    from pokeforge.db import APP_VERSION, SCHEMA_VERSION
     pyproject = open(os.path.join(ROOT, "pyproject.toml")).read()
     if 'version = "%s"' % APP_VERSION not in pyproject:
         failures.append("version drift: APP_VERSION=%s is not the pyproject "
                          "version" % APP_VERSION)
+    # 3b. PF-108 docs-consistency gate — README/quickstart schema claims,
+    #     compatibility docs + manifests, toolchain manifest shape
+    import json as _json
+    import re as _re
+    for doc in ("README.md", "docs/quickstart.md"):
+        text = open(os.path.join(ROOT, doc), encoding="utf-8").read()
+        for m in _re.finditer(r"[Nn]ew schema\s*\(?\s*v(\d+)", text):
+            if int(m.group(1)) != SCHEMA_VERSION:
+                failures.append(
+                    "%s labels a schema introduction as v%s; the code ships "
+                    "schema v%d (update the doc)" % (doc, m.group(1), SCHEMA_VERSION))
+    from pokeforge.compat import capability_matrix
+    expected_docs = capability_matrix.generate_docs()
+    actual_docs = open(os.path.join(ROOT, "docs", "compatibility.md"),
+                       encoding="utf-8").read()
+    if actual_docs != expected_docs:
+        failures.append("docs/compatibility.md is out of sync with the "
+                        "capability matrix (run scripts/gen_compat_docs.py)")
+    for pid, manifest in capability_matrix.build_all_manifests().items():
+        path = os.path.join(capability_matrix.manifest_dir(), pid + ".json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                actual = _json.load(f)
+        except (OSError, ValueError):
+            actual = None
+        if actual != manifest:
+            failures.append("compat manifest %s.json is out of sync with "
+                            "compat/profiles.py (run scripts/gen_compat_docs.py)"
+                            % pid)
+    tm_path = os.path.join(ROOT, "pokeforge", "data",
+                           "toolchain_manifest.json")
+    try:
+        with open(tm_path, encoding="utf-8") as f:
+            tm = _json.load(f)
+        if tm.get("schema") != 1 or not isinstance(tm.get("manifest_version"), int):
+            failures.append("toolchain manifest header is malformed (schema/"
+                            "manifest_version)")
+        components = tm.get("components") or {}
+        if not components:
+            failures.append("toolchain manifest has no components")
+        for key, comp in components.items():
+            if not comp.get("label") or not isinstance(comp.get("versions"), dict):
+                failures.append("toolchain manifest component %r is malformed" % key)
+                continue
+            for ver, platforms in comp["versions"].items():
+                for plat, entry in (platforms or {}).items():
+                    digest = (entry or {}).get("sha256")
+                    if digest is not None and (
+                            not isinstance(digest, str)
+                            or not _re.fullmatch(r"[0-9a-fA-F]{64}", digest)):
+                        failures.append("toolchain %s %s %s has a malformed "
+                                        "sha256 (must be null or 64 hex chars)"
+                                        % (key, ver, plat))
+    except (OSError, ValueError) as e:
+        failures.append("toolchain manifest is unreadable: %s" % e)
     # 4. the test suites
     for entry in SUITES:
         name, cmd = entry[0], entry[1]

@@ -155,10 +155,17 @@ Implemented from the capability audit & feature roadmap:
 | P4 | **Project templates** — Starter pack / Battle tower pack skeletons in the new-project wizard | New project wizard |
 | P4 | **In-app guide** — the safety loop, smart build, sprites, config and demo walkthrough | Guide view |
 
-New schema (v3, additive): `build_events`, `effects_cache`, `forms`,
-`graphics_assets`, `config_options`, `project_config_values`, `map_index`,
-`entity_journal`, plus `projects.emulator_path` / `last_build_*` and
-`species.icon_pal_index`. Old databases migrate in place on first launch.
+The SQLite schema is at **v5** and every migration is additive. v3 added
+`build_events`, `effects_cache`, `forms`, `graphics_assets`,
+`config_options`, `project_config_values`, `map_index`, `entity_journal`,
+plus `projects.emulator_path` / `last_build_*` and `species.icon_pal_index`;
+v4 added the transaction journal, build artifacts and mechanics tables; v5
+added crash-recovery columns (`transactions.resolved`,
+`recovered_state`, …), the PF-101 engine pin (`projects.engine_lock_json`)
+and the PF-105 plan hash guard (`change_plans.before_hashes_json`). Old
+databases migrate in place on first launch. `scripts/check.py` fails the
+build if `APP_VERSION`, the pyproject version, the schema version or any
+generated compatibility document ever drifts out of sync.
 
 ## Requirements
 
